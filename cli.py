@@ -8,8 +8,8 @@
     cli.py predict -d tahoe --sample-cell 0 --drug Panobinostat --conc 0.5uM
     cli.py selftest                                  preprocessing gate
 
-Nothing here imports the model until a prediction actually starts, so inspecting a
-1.5 GB file does not first load 16 GB of weights.
+Only `predict` and `examples` load the model, so inspecting a file costs seconds
+rather than the 16 GB the weights need.
 """
 import argparse
 import csv
@@ -37,16 +37,21 @@ DECODERS = {
     "tisch": "clinical treatments, tumour microenvironment (TISCH2)",
 }
 SAMPLE_CELL_DATASETS = ("tahoe", "k562")
+# Norman is CRISPR activation, not knockdown, but the model card documents only one
+# genetic format ("Gene knockdown:"). Say so rather than imply the text is right.
+ACTIVATION_DECODERS = ("norman",)
 
 
 def cmd_decoders(a):
     print("Pick the decoder whose assay and normalisation match your data.\n")
     width = max(len(d) for d in DECODERS)
     for name, what in DECODERS.items():
-        sample = "  (sample cells included)" if name in SAMPLE_CELL_DATASETS else ""
+        sample = "  <- sample cells included" if name in SAMPLE_CELL_DATASETS else ""
         print(f"  {name:<{width}}  {what}{sample}")
-    print("\nOnly the two marked above ship control cells. For every other decoder,")
-    print("pass --h5ad with your own baseline.")
+    print("\nOnly the two marked above ship sample cells you can predict from directly.")
+    print("Every other decoder needs --h5ad with a baseline of your own.")
+    print("\nnorman is a CRISPR activation screen. --knockdown writes the model card's")
+    print("'Gene knockdown:' text, which is the only genetic format the card documents.")
 
 
 def build_perturbation(a) -> str:
@@ -93,7 +98,7 @@ def resolve_baselines(a):
         )
         for w in dict.fromkeys(w for b in bs for w in b.warnings):
             print(f"Warning: {w}", flush=True)
-        print(f"{len(bs)} baseline(s) from {a.h5ad}: "
+        print(f"{len(bs)} baseline{'s' if len(bs) != 1 else ''} from {a.h5ad}: "
               f"{bs[0].genes_found:,}/{len(bs[0].genes):,} decoder genes present "
               f"({bs[0].coverage:.1%}), library-size target {bs[0].target_sum:,.0f}", flush=True)
         return [(b.name, b.genes, b.control, b.baseline, b.n_cells) for b in bs]
@@ -128,6 +133,10 @@ def parse_where(pairs):
 def cmd_predict(a):
     if a.dataset not in DECODERS:
         raise SystemExit(f"error: unknown decoder {a.dataset!r}. Run 'cli.py decoders' for the list.")
+    if a.knockdown and a.dataset in ACTIVATION_DECODERS:
+        print(f"Warning: {a.dataset} is a CRISPR activation screen, and --knockdown writes "
+              f"'Gene knockdown:'. The model card documents no activation-specific format, "
+              f"so this is a guess at the wording, not a documented one.", file=sys.stderr)
     text = build_perturbation(a)
 
     if a.dry_run:
@@ -140,12 +149,13 @@ def cmd_predict(a):
         return
 
     baselines = resolve_baselines(a)
-    print("Loading the model (about 10 s)...", flush=True)
+    print("Loading the model...", flush=True)
     import cellgemma as cg
 
     os.makedirs(a.out_dir, exist_ok=True)
     for name, genes, ctrl, base, n_cells in baselines:
-        print(f"[{name}] {n_cells:,} cell(s), {(ctrl > 0).sum():,} genes expressed", flush=True)
+        print(f"[{name}] {n_cells:,} cell{'s' if n_cells != 1 else ''}, "
+              f"{(ctrl > 0).sum():,} genes expressed", flush=True)
         t0 = time.time()
         out, expr, lfc = cg.predict(
             a.dataset, text, max_new_tokens=a.max_new_tokens, profile=(genes, ctrl, base)
@@ -212,28 +222,31 @@ def main():
 
     p = sub.add_parser("inspect", help="show a file's cells, annotations and gene coverage (no model)")
     p.add_argument("h5ad")
-    p.add_argument("--gene-column", metavar="COL")
-    p.add_argument("--layer")
+    p.add_argument("--gene-column", metavar="COL",
+                   help="var column with gene symbols, for Ensembl-indexed files")
+    p.add_argument("--layer", help="layer holding raw counts (default: X)")
     p.set_defaults(fn=lambda a: ud.inspect_h5ad(a.h5ad, a.gene_column, a.layer))
 
     p = sub.add_parser("check", help="build baselines and summarise them, without running the model")
-    p.add_argument("-d", "--dataset", required=True, help="decoder name; see 'cli.py decoders'")
+    p.add_argument("-d", "--decoder", "--dataset", dest="dataset", required=True,
+                   metavar="NAME", help="decoder to build for; see 'cli.py decoders'")
     add_data_args(p, h5ad_positional=True)
     p.set_defaults(fn=cmd_check)
 
-    p = sub.add_parser("predict", help="run a prediction")
-    p.add_argument("-d", "--dataset", required=True, help="decoder name; see 'cli.py decoders'")
+    p = sub.add_parser("predict", help="predict a perturbation response and write per-gene results")
+    p.add_argument("-d", "--decoder", "--dataset", dest="dataset", required=True,
+                   metavar="NAME", help="decoder to predict with; see 'cli.py decoders'")
     add_data_args(p, h5ad_positional=False)
     g = p.add_argument_group("baseline from a shipped sample cell (tahoe and k562 only)")
-    g.add_argument("--sample-cell", type=int, default=0, metavar="N", help="which of the 100 sample cells (default 0)")
+    g.add_argument("--sample-cell", type=int, default=0, metavar="N", help="which shipped control cell to start from (default 0)")
     g = p.add_argument_group("the perturbation: give exactly one")
-    g.add_argument("--drug", metavar="NAME", help="drug name; SMILES is fetched from PubChem unless --smiles is given")
+    g.add_argument("--drug", metavar="NAME", help="drug name. Sends the name to PubChem to fetch its SMILES, unless --smiles is given")
     g.add_argument("--smiles", help="SMILES for --drug, skipping the PubChem lookup")
     g.add_argument("--conc", metavar="C", help="concentration for --drug, e.g. 0.5uM or 500nM")
     g.add_argument("--knockdown", action="append", metavar="GENE", help="gene to knock down; repeat for a combination")
     g.add_argument("--cytokine", action="append", metavar="GENE", help="cytokine as its gene name; repeatable")
-    g.add_argument("--perturbation", metavar="TEXT", help="raw perturbation text, formatted yourself")
-    p.add_argument("--max-new-tokens", type=int, default=8192, help="generation cap (default 8192; 512 is a quick look)")
+    g.add_argument("--perturbation", metavar="TEXT", help="perturbation text you have formatted yourself, in the model card's layout")
+    p.add_argument("--max-new-tokens", type=int, default=8192, help="generation cap (default 8192, up to ~15 min; 512 takes about a minute)")
     p.add_argument("--out-dir", default="outputs")
     p.add_argument("--dry-run", action="store_true", help="print the perturbation text and stop, without loading the model")
     p.set_defaults(fn=cmd_predict)
@@ -263,7 +276,7 @@ def cmd_check(a):
         obs_filter=parse_where(a.where), group_by=a.group_by,
         min_cells=a.min_cells, target_sum=a.target_sum,
     )
-    print(f"{len(bs)} baseline(s) for the {a.dataset} decoder "
+    print(f"{len(bs)} baseline{'s' if len(bs) != 1 else ''} for the {a.dataset} decoder "
           f"({bs[0].genes_found:,} of {len(bs[0].genes):,} decoder genes present, "
           f"library-size target {bs[0].target_sum:,.0f})")
     for b in bs:
