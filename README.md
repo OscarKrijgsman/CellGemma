@@ -2,7 +2,9 @@
 
 Runs Google DeepMind's [CellGemma](https://huggingface.co/google/cellgemma-e4b) on a Mac, using the GPU via PyTorch's MPS backend. CellGemma predicts how a cell's transcriptome responds to a perturbation (a drug, a CRISPR knockdown, a cytokine) and returns ranked up- and downregulated genes. A small dataset-specific decoder then turns that list into expression and log-fold-change vectors.
 
-[ARCHITECTURE.md](ARCHITECTURE.md) has a diagram and a component-by-component split of what comes from Google and what was built here.
+![What Google ships and what wraps it](docs/architecture.svg)
+
+Blue is Google's, orange dashed is ours, and each box says which it is. [ARCHITECTURE.md](ARCHITECTURE.md) has the component-by-component split behind it.
 
 Four files:
 
