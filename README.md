@@ -117,6 +117,8 @@ Verify the preprocessing end to end at any time:
 
 It writes the shipped k562 control profiles back into an `.h5ad` as counts, runs them through the loader, and requires the published log1p values back exactly. Two mutations that must break it — counts moved onto the wrong gene names, and a doubled library-size target — have to be caught, so the check can't pass by accident.
 
+That check is synthetic by construction. The loader was also run against real raw data: the 10,691 control cells of `ReplogleWeissman2022_K562_essential.h5ad`, preprocessed from counts and compared with Google's own k562 control profile. Pearson r 0.999, Spearman 0.993, and 963 of the top 1,000 ranked genes shared, which is the part the prompt actually carries.
+
 The web UI still uses the sample control cells only.
 
 CellGemma is a research model. Its predictions are hypotheses to test at the bench, not results.
