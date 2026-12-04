@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CellGemma</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <h1>CellGemma</h1>
+  <span class="sub">Predicted transcriptional response to a perturbation &middot; runs locally on <span id="device">&hellip;</span></span>
+  <span class="error" id="conn" hidden>Server not responding. Is uvicorn still running?</span>
+</header>
+
+<div class="layout">
+  <aside class="side">
+    <section class="card">
+      <h2>New prediction</h2>
+      <div class="tabs" role="tablist">
+        <button role="tab" data-ctx="tahoe" aria-selected="true">Drug</button>
+        <button role="tab" data-ctx="k562" aria-selected="false">Knockdown</button>
+      </div>
+      <p class="ctx-note" id="ctx-note"></p>
+
+      <form id="form-drug" data-ctx="tahoe">
+        <label>Drug name
+          <div class="row">
+            <input name="drug_name" required placeholder="e.g. Panobinostat" autocomplete="off">
+            <button type="button" id="lookup" class="ghost" title="Sends the drug name to PubChem">Look up SMILES</button>
+          </div>
+        </label>
+        <label>SMILES
+          <textarea name="smiles" rows="2" required spellcheck="false" placeholder="Paste, or look up by name"></textarea>
+        </label>
+        <div class="row">
+          <label class="grow">Concentration
+            <input name="concentration" type="number" step="any" min="0" required placeholder="0.5">
+          </label>
+          <label>Unit
+            <select name="unit"><option>nM</option><option selected>uM</option><option>mM</option></select>
+          </label>
+        </div>
+      </form>
+
+      <form id="form-kd" data-ctx="k562" hidden>
+        <label>Genes to knock down
+          <div class="row">
+            <input id="gene-input" list="kg-genes" placeholder="e.g. MYC" autocomplete="off" spellcheck="false">
+            <button type="button" id="add-gene" class="ghost">Add</button>
+          </div>
+        </label>
+        <datalist id="kg-genes"></datalist>
+        <ul class="chips" id="gene-chips"></ul>
+        <p class="hint">Two or more genes = combinatorial knockdown.</p>
+      </form>
+
+      <details class="advanced">
+        <summary>Options</summary>
+        <label>Control cell
+          <div class="row">
+            <select id="cell"></select>
+            <button type="button" id="random-cell" class="ghost">Random</button>
+          </div>
+        </label>
+        <label>Token limit
+          <select id="max-tokens">
+            <option value="8192" selected>8,192: full prediction (up to ~15 min)</option>
+            <option value="2048">2,048: quick look (~4 min)</option>
+            <option value="512">512: top genes only (~1 min)</option>
+          </select>
+        </label>
+        <label>Label <input id="label" placeholder="Defaults to the perturbation"></label>
+      </details>
+
+      <p class="error" id="form-error" role="alert"></p>
+      <button id="submit" class="primary">Queue prediction</button>
+    </section>
+
+    <section class="card runs">
+      <h2>Runs</h2>
+      <ul id="runs"></ul>
+      <p class="empty" id="runs-empty">No runs yet.</p>
+    </section>
+  </aside>
+
+  <main id="detail">
+    <div class="placeholder">
+      <p>Queue a prediction on the left. Runs go one at a time; you can close this tab and come back.</p>
+    </div>
+  </main>
+</div>
+
+<template id="tpl-detail">
+  <section class="card head">
+    <div class="title-row">
+      <div>
+        <h2 data-f="label"></h2>
+        <p class="meta" data-f="meta"></p>
+      </div>
+      <div class="actions">
+        <button class="ghost" data-a="cancel" hidden>Cancel</button>
+        <a class="ghost btn" data-a="csv" hidden>CSV</a>
+        <a class="ghost btn" data-a="txt" hidden>Raw output</a>
+      </div>
+    </div>
+    <div class="progress" data-f="progress" hidden>
+      <div class="bar"><div class="fill"></div></div>
+      <p class="meta" data-f="progress-text"></p>
+    </div>
+    <p class="error" data-f="error"></p>
+    <dl class="stats" data-f="stats" hidden></dl>
+    <details class="prompt"><summary>Perturbation as sent to the model</summary><pre data-f="ptext"></pre></details>
+  </section>
+
+  <section class="card" data-f="results" hidden>
+    <div class="title-row">
+      <h3>Predicted log-fold change vs. control expression</h3>
+      <label class="inline">Highlight top
+        <select data-f="topn"><option>25</option><option selected>50</option><option>100</option><option>250</option></select>
+        genes per direction
+      </label>
+    </div>
+    <div class="legend">
+      <span><i class="sw up"></i>Model call: up</span>
+      <span><i class="sw down"></i>Model call: down</span>
+      <span><i class="sw rest"></i>Other genes</span>
+    </div>
+    <div class="plot-wrap"><canvas data-f="ma"></canvas><div class="tip" hidden></div></div>
+    <p class="caption">Each dot is a gene. x: expression in the control cell (log1p). y: predicted log-fold change after the perturbation. Coloured dots are the model's top-ranked calls.</p>
+  </section>
+
+  <section class="tables" data-f="tables" hidden>
+    <div class="card"><h3>Up <span class="count" data-f="n-up"></span></h3><input class="filter" placeholder="Filter genes" data-filter="up"><div class="scroll"><table data-t="up"></table></div></div>
+    <div class="card"><h3>Down <span class="count" data-f="n-down"></span></h3><input class="filter" placeholder="Filter genes" data-filter="down"><div class="scroll"><table data-t="down"></table></div></div>
+  </section>
+
+  <section class="card" data-f="compare" hidden>
+    <div class="title-row">
+      <h3>Compare with another run</h3>
+      <select data-f="compare-with"><option value="">Choose a finished run on the same cells&hellip;</option></select>
+    </div>
+    <div class="plot-wrap" data-f="cmp-wrap" hidden><canvas data-f="cmp"></canvas><div class="tip" hidden></div></div>
+    <p class="caption" data-f="cmp-caption"></p>
+  </section>
+</template>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,4 +1,7 @@
-"""CellGemma smoke test: the Hugging Face model card example (google/cellgemma-e4b), plus timing and saved outputs."""
+"""CellGemma pipeline from the Hugging Face model card (google/cellgemma-e4b).
+
+Run directly for the card's two examples; app/server.py imports it for the web UI.
+"""
 import time
 import json
 from huggingface_hub import hf_hub_download
@@ -6,14 +9,27 @@ import numpy as np
 import safetensors.torch
 import torch
 from torch import nn
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    StoppingCriteria,
+    StoppingCriteriaList,
+)
 
 
 MODEL_ID = "google/cellgemma-e4b"
 tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
+# Pin to MPS: with device_map="auto", accelerate offloaded layers to disk on a
+# 32 GB Mac with 47% memory free, which runs silently and slowly. Pinned, a model
+# that doesn't fit fails at load instead.
 model = AutoModelForCausalLM.from_pretrained(
-    MODEL_ID, device_map="auto", dtype=torch.bfloat16
+    MODEL_ID,
+    device_map={"": "mps"} if torch.backends.mps.is_available() else "auto",
+    dtype=torch.bfloat16,
 ).eval()
+_offloaded = [n for n, p in model.named_parameters() if p.device.type == "meta"]
+if _offloaded:
+    raise RuntimeError(f"{len(_offloaded)} parameters were offloaded to disk, e.g. {_offloaded[0]}")
 
 
 def load_hf_json(filename: str):
@@ -95,23 +111,42 @@ def build_prompt(perturbation_text, genes, ctrl_expr, baseline) -> str:
         "Target: "
     )
 
+def _print_progress(n: int, elapsed: float, done: bool = False):
+    if done:
+        print(f"    done: {n} tokens in {elapsed:.0f}s", flush=True)
+    elif n % 500 == 0:
+        print(f"    {n} tokens, {elapsed:.0f}s", flush=True)
+
+
 class _Progress:
-    """Prints a token count every 500 generated tokens (generate() is otherwise silent)."""
-    def __init__(self):
+    """Streamer that reports the generated-token count (generate() is otherwise silent)."""
+    def __init__(self, on_progress):
         self.n, self.t0, self.first = 0, time.time(), True
+        self.on_progress = on_progress
     def put(self, ids):
-        if self.first:  # first call carries the prompt
+        if self.first:  # first call carries the prompt; time generation from here
             self.first = False
+            self.t0 = time.time()
             return
         self.n += ids.numel()
-        if self.n % 500 == 0:
-            print(f"    {self.n} tokens, {time.time() - self.t0:.0f}s", flush=True)
+        self.on_progress(self.n, time.time() - self.t0)
     def end(self):
-        print(f"    done: {self.n} tokens in {time.time() - self.t0:.0f}s", flush=True)
+        self.on_progress(self.n, time.time() - self.t0, done=True)
+
+
+class _StopWhen(StoppingCriteria):
+    def __init__(self, should_stop):
+        self.should_stop = should_stop
+    def __call__(self, input_ids, scores, **kwargs):
+        return self.should_stop()
 
 
 def generate(
-    prompt: str, temperature: float = 0.7, max_new_tokens: int = 8192
+    prompt: str,
+    temperature: float = 0.7,
+    max_new_tokens: int = 8192,
+    on_progress=_print_progress,
+    should_stop=None,
 ) -> str:
     """Generates ranked residual DEGs (+GENE / -GENE) with CellGemma."""
     inputs = tokenizer(
@@ -123,7 +158,10 @@ def generate(
     with torch.no_grad():
         outputs = model.generate(
             **inputs,
-            streamer=_Progress(),
+            streamer=_Progress(on_progress),
+            stopping_criteria=(
+                StoppingCriteriaList([_StopWhen(should_stop)]) if should_stop else None
+            ),
             max_new_tokens=max_new_tokens,
             do_sample=True,
             temperature=temperature,

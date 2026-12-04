@@ -24,6 +24,8 @@ python3.15 -m venv .venv
 HF_HUB_DISABLE_XET=1 .venv/bin/hf download google/cellgemma-e4b
 ```
 
+The model is pinned to the GPU. With the model card's `device_map="auto"`, accelerate once offloaded layers to disk on this 32 GB Mac with half its memory free, which slows generation without any error; `cellgemma.py` now refuses to start if any layer lands off the GPU.
+
 `HF_HUB_DISABLE_XET=1` is there on purpose. The default Xet transfer stalled at 537 MB into one shard and sat there for 8 minutes; plain HTTP finished, resuming on its own after read timeouts. Download time was about an hour on the connection used here.
 
 ## Run
@@ -34,6 +36,24 @@ HF_HUB_OFFLINE=1 .venv/bin/python -u cellgemma.py myc_kd_k562         # one exam
 ```
 
 Keep `-u` and don't pipe the output through `tail` or `grep`. Buffered output makes a working run look hung for its whole duration.
+
+## Web interface
+
+```bash
+HF_HUB_OFFLINE=1 .venv/bin/python -m uvicorn app.server:app --port 8001
+```
+
+Then open http://localhost:8001. The model loads once at startup and stays in memory.
+
+- **Drug** runs on A549 control cells with the Tahoe decoder. Type a drug name and press *Look up SMILES* to fetch the structure from PubChem; this sends the drug name to NCBI and nothing else. Typed or fetched, every SMILES is canonicalised with RDKit, because RDKit's form matches the model card's example exactly.
+- **Knockdown** runs on K562 control cells with the K562 Perturb-seq decoder. Add one gene, or several for a combinatorial knockdown. Genes need an entry in `kg_sentences.json` (19,881 do).
+- **Options**: pick one of 100 control cells, and a token limit. 512 tokens gives the top ~250 genes in about a minute; 8,192 is the full prediction at up to 15 minutes.
+
+Runs queue and execute one at a time in the background, so you can queue several and close the tab. Each run is saved under `runs/<id>/`, survives a server restart, and has a plot of predicted log-fold change against control expression, sortable up/down tables, CSV and raw-output downloads, and a comparison against any other finished run on the same cells. A run that was generating when the server stopped is marked failed; queued runs resume.
+
+The comparison reports two correlations. Raw log-fold changes correlate strongly between any two runs on the same cell, because both include the dataset-wide mean shift: MYC vs MAX knockdown gave r = 0.80 on raw values and r = 0.15 on the model's residual. The residual figure is the one that says whether the model treats two perturbations alike.
+
+Only `tahoe` and `k562` ship control cells, which is why the UI offers two contexts. The other 11 decoders need your own baseline.
 
 Each run writes `outputs/<name>.txt` (the raw `+GENE/-GENE` list) and `outputs/<name>_lfc.npy` (predicted log-fold change per gene, in the decoder's gene order).
 
