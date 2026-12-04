@@ -11,9 +11,8 @@ of model weights. That costs one duplicated four-line JSON helper.
 Imported by cli.py, which is the command-line entry point. Importing this module
 does not load the model, so inspecting a file stays fast.
 """
-import argparse
+import functools
 import json
-import os
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -34,15 +33,23 @@ def load_hf_json(filename: str):
         return json.load(f)
 
 
+@functools.lru_cache(maxsize=None)
+def _gene_space(dataset: str):
+    md = load_hf_json(f"decoders/{dataset}/mean_delta_global.json")
+    return tuple(g.upper() for g in md), np.array([float(md[g]) for g in md], dtype=np.float32)
+
+
 def dataset_genes(dataset: str) -> tuple[list[str], np.ndarray]:
     """The decoder's gene space and its mean-shift vector, in a fixed order.
 
     For tahoe and k562, where controls_sample.json lets this be checked, these keys
     are exactly the gene set those controls use.
+
+    Cached, because a file summary intersects against all 13 and reparsing them each
+    time cost 5.7 s per web request. Callers get copies: the cache must stay clean.
     """
-    md = load_hf_json(f"decoders/{dataset}/mean_delta_global.json")
-    genes = [g.upper() for g in md]
-    return genes, np.array([float(md[g]) for g in md], dtype=np.float32)
+    genes, mean_delta = _gene_space(dataset)
+    return list(genes), mean_delta.copy()
 
 
 @dataclass
@@ -88,6 +95,42 @@ def layer_names(adata) -> list[str]:
     return [k for k in adata.layers if k is not None]
 
 
+def _value_warnings(sample: np.ndarray) -> list[str]:
+    """Do these values look like raw counts? Shared by both sampling routes."""
+    if not sample.size:
+        return []
+    hi = float(sample.max())
+    if not np.allclose(sample, np.round(sample)):
+        return [f"Values are not integers (max {hi:.2f}); CellGemma expects raw counts."]
+    if hi < 30:
+        return [f"Highest value is only {hi:.0f}; this may already be normalised or log1p'd."]
+    return []
+
+
+def _stored_value_sample(path, layer=None, blocks=10, block=20_000) -> np.ndarray:
+    """A spread sample of the stored values, without materialising the matrix.
+
+    Sampling rows is the obvious way and is a trap. A CSC-encoded file stores
+    column-major, so reading 200 rows scans every stored value: on the 111k-cell
+    Norman h5ad that is 361 M values and 4.9 s, and it costs the same for 8 rows.
+    Reading blocks of the value array is O(sample) whatever the layout, and the
+    integer and magnitude checks do not care which cells the values came from.
+    """
+    import h5py
+
+    with h5py.File(path, "r") as h:
+        node = h[f"layers/{layer}"] if layer else h["X"]
+        if isinstance(node, h5py.Group):  # sparse: data/indices/indptr
+            data = node["data"]
+            n = data.shape[0]
+            if n <= blocks * block:
+                return data[:]
+            starts = np.linspace(0, n - block, blocks, dtype=np.int64)
+            return np.concatenate([data[s:s + block] for s in starts])
+        rows = min(200, node.shape[0])  # dense: rows are cheap
+        return np.asarray(node[:rows])
+
+
 def _counts_matrix(adata, layer=None):
     """Raw counts as a matrix, with a warning if they don't look raw."""
     X = adata.layers[layer] if layer else adata.X
@@ -99,13 +142,7 @@ def _counts_matrix(adata, layer=None):
                 break
     sample = X[: min(200, X.shape[0])]
     sample = sample.toarray() if hasattr(sample, "toarray") else np.asarray(sample)
-    if sample.size:
-        hi = float(sample.max())
-        if not np.allclose(sample, np.round(sample)):
-            warnings.append(f"Values are not integers (max {hi:.2f}); CellGemma expects raw counts.")
-        elif hi < 30:
-            warnings.append(f"Highest value is only {hi:.0f}; this may already be normalised or log1p'd.")
-    return X, warnings
+    return X, warnings + _value_warnings(sample)
 
 
 def _select(adata, obs_filter):
@@ -205,44 +242,113 @@ def load_h5ad_baselines(
     return out
 
 
-def inspect_h5ad(path, gene_column=None, layer=None):
-    """Print what's in the file and how well its genes match each decoder."""
+# The 13 decoders, grouped by assay, with what each was trained on. cli.py prints
+# these and app/server.py serves them, so they are spelled out only here.
+DECODER_WHAT = {
+    "tahoe": "small molecules, cancer cell lines (Tahoe-100M)",
+    "sciplex": "small molecules, A549/K562/MCF7 (SciPlex 3)",
+    "emeraldbay": "small molecules and combinations (EmeraldBay)",
+    "l1000": "small molecules, bulk assay (LINCS L1000)",
+    "k562": "CRISPRi knockdown, K562 (Nadig/Replogle)",
+    "hepg2": "CRISPRi knockdown, HepG2 (Nadig/Replogle)",
+    "jurkat": "CRISPRi knockdown, Jurkat (Nadig/Replogle)",
+    "rpe1": "CRISPRi knockdown, RPE1 (Nadig/Replogle)",
+    "norman": "CRISPRa, single and paired, K562 (Norman)",
+    "vcc": "CRISPR knockdown, embryonic stem cells (Virtual Cell Challenge)",
+    "parse": "cytokines, PBMC across donors (Parse 10M)",
+    "dong": "cytokines, PBMC subpopulations (Dong)",
+    "tisch": "clinical treatments, tumour microenvironment (TISCH2)",
+}
+ALL_DECODERS = tuple(DECODER_WHAT)
+MAX_LISTED_VALUES = 25
+
+
+def summarise_h5ad(path, gene_column=None, layer=None) -> dict:
+    """What's in the file and how its genes match each decoder, as plain data.
+
+    backed="r" reads obs/var and leaves the counts matrix on disk: 0.1 s against
+    17.7 s for a full read of a 1.5 GB file, and a summary never needs all of X.
+    The CLI prints this; the web UI serves it as JSON.
+    """
     import anndata
 
-    adata = anndata.read_h5ad(path)
-    print(f"{path}\n  {adata.n_obs:,} cells x {adata.n_vars:,} genes")
-    print(f"  layers: {layer_names(adata) or 'none'}")
-    _, warnings = _counts_matrix(adata, layer)
+    adata = anndata.read_h5ad(path, backed="r")
+    out = {
+        "path": str(path),
+        "n_obs": int(adata.n_obs),
+        "n_vars": int(adata.n_vars),
+        "layers": layer_names(adata),
+        "var_columns": list(adata.var.columns),
+        "obs": [],
+        "coverage": [],
+        "symbols": None,
+        "symbol_error": None,
+        "warnings": [],
+    }
+    out["warnings"] = []
+    if layer is None:
+        for cand in ("counts", "raw_counts"):
+            if cand in out["layers"]:
+                out["warnings"].append(
+                    f"Using X, but a {cand!r} layer exists. Pass --layer {cand} if X is normalised.")
+                break
+    try:
+        out["warnings"] += _value_warnings(_stored_value_sample(path, layer))
+    except (KeyError, OSError) as e:
+        out["warnings"].append(f"Could not sample the counts: {type(e).__name__}: {e}")
 
-    print("\nobs columns (candidates for --group-by / --where):")
     for col in adata.obs.columns:
         vals = adata.obs[col].astype(str)
-        uniq = vals.unique()
-        if len(uniq) <= 25:
-            top = vals.value_counts().head(6)
-            shown = ", ".join(f"{k} ({v:,})" for k, v in top.items())
-            more = f", +{len(uniq) - len(top)} more" if len(uniq) > len(top) else ""
-            print(f"  {col:28} {len(uniq):>5} values: {shown}{more}")
-        else:
-            print(f"  {col:28} {len(uniq):>5} values (too many to list)")
+        n_unique = int(vals.nunique())
+        entry = {"name": col, "n_unique": n_unique, "values": None}
+        if n_unique <= MAX_LISTED_VALUES:
+            entry["values"] = [{"value": str(k), "count": int(v)}
+                               for k, v in vals.value_counts().items()]
+        out["obs"].append(entry)
 
-    print(f"\nvar columns: {list(adata.var.columns) or 'none'}")
     try:
         symbols, source = _symbols(adata, gene_column)
     except ValueError as e:
-        print(f"  gene symbols: {e}")
-        return
-    print(f"  gene symbols: from {source}, e.g. {', '.join(symbols[:5])}")
+        out["symbol_error"] = str(e)
+        return out
 
-    print("\ngene overlap per decoder (how much of the decoder's space your file covers):")
+    out["symbols"] = {"source": source, "examples": [str(x) for x in symbols[:5]]}
     present = set(symbols)
-    for ds in ("tahoe", "k562", "hepg2", "jurkat", "rpe1", "sciplex", "emeraldbay",
-               "l1000", "norman", "vcc", "parse", "dong", "tisch"):
+    for ds in ALL_DECODERS:
         genes, _ = dataset_genes(ds)
         hit = len(present & set(genes))
-        flag = "" if hit / len(genes) >= 0.5 else "   <- low"
-        print(f"  {ds:12} {hit:6,} / {len(genes):,} ({hit / len(genes):5.1%}){flag}")
-    for w in warnings:
+        out["coverage"].append({"decoder": ds, "found": hit, "total": len(genes),
+                                "fraction": hit / len(genes)})
+    return out
+
+
+def inspect_h5ad(path, gene_column=None, layer=None):
+    """Print what's in the file and how well its genes match each decoder."""
+    d = summarise_h5ad(path, gene_column, layer)
+    print(f"{d['path']}\n  {d['n_obs']:,} cells x {d['n_vars']:,} genes")
+    print(f"  layers: {d['layers'] or 'none'}")
+
+    print("\nobs columns (candidates for --group-by / --where):")
+    for col in d["obs"]:
+        if col["values"] is None:
+            print(f"  {col['name']:28} {col['n_unique']:>5} values (too many to list)")
+            continue
+        top = col["values"][:6]
+        shown = ", ".join(f"{v['value']} ({v['count']:,})" for v in top)
+        more = f", +{col['n_unique'] - len(top)} more" if col["n_unique"] > len(top) else ""
+        print(f"  {col['name']:28} {col['n_unique']:>5} values: {shown}{more}")
+
+    print(f"\nvar columns: {d['var_columns'] or 'none'}")
+    if d["symbol_error"]:
+        print(f"  gene symbols: {d['symbol_error']}")
+        return
+    print(f"  gene symbols: from {d['symbols']['source']}, e.g. {', '.join(d['symbols']['examples'])}")
+
+    print("\ngene overlap per decoder (how much of the decoder's space your file covers):")
+    for c in d["coverage"]:
+        flag = "" if c["fraction"] >= 0.5 else "   <- low"
+        print(f"  {c['decoder']:12} {c['found']:6,} / {c['total']:,} ({c['fraction']:5.1%}){flag}")
+    for w in d["warnings"]:
         print(f"\nWarning: {w}")
 
 
@@ -309,4 +415,24 @@ def selftest(tmpdir=None):
     print(f"  mutation, library-size target doubled:     err {err_tgt:.2e}"
           f" -> {'caught' if caught_target else 'MISSED'}")
 
-    return ok and caught_shuffle and caught_target
+    # The counts sampler reads stored values, not rows, so it must behave the same
+    # whether the file is dense, CSR or CSC, and must still flag non-raw values.
+    import scipy.sparse as sp
+
+    layouts = {"dense": lambda m: m, "csr": sp.csr_matrix, "csc": sp.csc_matrix}
+    raw = np.rint(counts).astype(np.float32)
+    normalised = np.log1p(raw / np.maximum(raw.sum(1, keepdims=True), 1) * 1e4).astype(np.float32)
+    sampler_ok = True
+    for name, conv in layouts.items():
+        for label, M, want_warning in (("counts", raw, False), ("log1p", normalised, True)):
+            f = f"{tmp}/sample_{name}_{label}.h5ad"
+            anndata.AnnData(X=conv(M.copy())).write_h5ad(f)
+            got = bool(_value_warnings(_stored_value_sample(f)))
+            if got != want_warning:
+                sampler_ok = False
+                print(f"  counts sampler, {name}/{label}: expected "
+                      f"{'a warning' if want_warning else 'none'}, got the opposite -> FAIL")
+    print(f"  counts sampler across dense/CSR/CSC, both directions"
+          f" -> {'PASS' if sampler_ok else 'FAIL'}")
+
+    return ok and caught_shuffle and caught_target and sampler_ok

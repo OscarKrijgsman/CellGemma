@@ -21,21 +21,7 @@ import numpy as np
 
 import userdata as ud
 
-DECODERS = {
-    "tahoe": "small molecules, cancer cell lines (Tahoe-100M)",
-    "sciplex": "small molecules, A549/K562/MCF7 (SciPlex 3)",
-    "emeraldbay": "small molecules and combinations (EmeraldBay)",
-    "l1000": "small molecules, bulk assay (LINCS L1000)",
-    "k562": "CRISPRi knockdown, K562 (Nadig/Replogle)",
-    "hepg2": "CRISPRi knockdown, HepG2 (Nadig/Replogle)",
-    "jurkat": "CRISPRi knockdown, Jurkat (Nadig/Replogle)",
-    "rpe1": "CRISPRi knockdown, RPE1 (Nadig/Replogle)",
-    "norman": "CRISPRa, single and paired, K562 (Norman)",
-    "vcc": "CRISPR knockdown, embryonic stem cells (Virtual Cell Challenge)",
-    "parse": "cytokines, PBMC across donors (Parse 10M)",
-    "dong": "cytokines, PBMC subpopulations (Dong)",
-    "tisch": "clinical treatments, tumour microenvironment (TISCH2)",
-}
+DECODERS = ud.DECODER_WHAT
 SAMPLE_CELL_DATASETS = ("tahoe", "k562")
 # Norman is CRISPR activation, not knockdown, but the model card documents only one
 # genetic format ("Gene knockdown:"). Say so rather than imply the text is right.

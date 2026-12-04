@@ -6,6 +6,7 @@ Start from the repo root:
 import csv
 import io
 import json
+import os
 import queue
 import threading
 import time
@@ -21,21 +22,40 @@ from pydantic import BaseModel, Field
 
 import cellgemma as cg
 import perturb
+import userdata as ud
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNS = ROOT / "runs"
 RUNS.mkdir(exist_ok=True)
 STATIC = Path(__file__).resolve().parent / "static"
 
-# Only these two datasets ship control cells in controls_sample.json, so they are
-# the only contexts a prediction can start from until a user-data loader exists.
-CONTEXTS = {
-    "tahoe": {"kind": "drug", "label": "Drug on A549 (Tahoe)"},
-    "k562": {"kind": "knockdown", "label": "CRISPRi knockdown on K562"},
+# Only these two ship control cells in controls_sample.json. Every other decoder
+# needs a baseline from the user's own .h5ad.
+SAMPLE_DATASETS = {
+    "tahoe": {"label": "A549 control cells (Tahoe)"},
+    "k562": {"label": "K562 control cells (Nadig/Replogle)"},
 }
 CONTROLS = cg.load_hf_json("controls_sample.json")
 KG = cg.load_hf_json("kg_sentences.json")
-DECODERS = {name: cg.load_decoder(name) for name in CONTEXTS}
+
+# Where the file picker looks. Colon-separated, like PATH. Unset means no listing,
+# and the user types a path instead; the server reads only what they name.
+DATA_DIRS = [Path(d).expanduser() for d in
+             os.environ.get("CELLGEMMA_DATA_DIR", "").split(":") if d.strip()]
+
+_decoders: dict[str, tuple] = {}
+_decoder_lock = threading.Lock()
+
+
+def decoder_for(name: str):
+    """Load a decoder once and keep it. All 13 are reachable from user data, and
+    each is a small MLP, so there is no reason to preload them all at startup."""
+    if name not in ud.ALL_DECODERS:
+        raise HTTPException(400, f"Unknown decoder {name!r}")
+    with _decoder_lock:
+        if name not in _decoders:
+            _decoders[name] = cg.load_decoder(name)
+        return _decoders[name]
 
 jobs: dict[str, dict] = {}
 jobs_lock = threading.Lock()
@@ -61,15 +81,46 @@ def update(job_id: str, **fields):
 def perturbation_text(job: dict) -> str:
     if job["kind"] == "drug":
         return perturb.drug_text(job["drug_name"], job["smiles"], job["concentration"], job["unit"])
+    if job["kind"] == "cytokine":
+        return perturb.cytokine_text(job["genes"])
     return perturb.knockdown_text(job["genes"])
+
+
+def build_profile(job: dict):
+    """(genes, control, baseline) for one run, from the user's .h5ad or a sample cell.
+
+    Pseudobulking an .h5ad reads the whole counts matrix, about 18 s for a 1.5 GB
+    file. That runs in the worker thread, not the request, so submitting stays fast.
+    """
+    _, mean_deltas = decoder_for(job["dataset"])
+    if job.get("source") != "h5ad":
+        return cg.load_control_cell(job["dataset"], job["cell_idx"], mean_deltas)
+
+    bs = ud.load_h5ad_baselines(
+        job["h5ad"], job["dataset"],
+        layer=job.get("layer") or None,
+        gene_column=job.get("gene_column") or None,
+        obs_filter=job.get("where") or None,
+        group_by=None,
+        min_cells=1,
+        target_sum=job.get("target_sum") or None,
+    )
+    if not bs:
+        raise ValueError("No cells matched the filters, so there is no baseline to predict from")
+    b = bs[0]
+    update(job["id"], n_cells=b.n_cells, genes_found=b.genes_found,
+           coverage=round(b.coverage, 4), target_sum=round(b.target_sum, 1),
+           baseline_warnings=b.warnings)
+    return b.genes, b.control, b.baseline
 
 
 def run_job(job_id: str):
     job = update(job_id, status="running", started=time.time())
     save_job(job)
-    dataset = job["dataset"]
-    decoder, mean_deltas = DECODERS[dataset]
-    genes, ctrl, baseline = cg.load_control_cell(dataset, job["cell_idx"], mean_deltas)
+    decoder, _ = decoder_for(job["dataset"])
+    genes, ctrl, baseline = build_profile(job)
+    job = update(job["id"], baseline_ready=True)
+    save_job(job)
     prompt = cg.build_prompt(job["perturbation_text"], genes, ctrl, baseline)
     stop = cancel_flags[job_id]
 
@@ -95,6 +146,8 @@ def run_job(job_id: str):
     np.save(d / "lfc.npy", lfc)
     np.save(d / "expr.npy", expr)
     np.save(d / "control.npy", ctrl)
+    np.save(d / "baseline.npy", baseline)
+    (d / "genes.json").write_text(json.dumps(genes))
     save_job(update(
         job_id,
         status="done",
@@ -139,6 +192,8 @@ app = FastAPI(title="CellGemma")
 
 class JobIn(BaseModel):
     dataset: str
+    kind: str = ""
+    source: str = "sample"
     cell_idx: int = Field(0, ge=0)
     label: str = ""
     max_new_tokens: int = Field(8192, ge=256, le=8192)
@@ -147,6 +202,45 @@ class JobIn(BaseModel):
     concentration: float = Field(0, ge=0)
     unit: str = "uM"
     genes: list[str] = []
+    # own-data baseline
+    h5ad: str = ""
+    where: dict[str, str] = {}
+    group_by: str = ""
+    min_cells: int = Field(10, ge=1)
+    gene_column: str = ""
+    layer: str = ""
+    target_sum: float | None = None
+
+
+def checked_path(path: str) -> Path:
+    p = Path(path).expanduser()
+    if p.suffix != ".h5ad":
+        raise HTTPException(400, f"Not an .h5ad file: {path}")
+    if not p.is_file():
+        raise HTTPException(400, f"No such file: {p}")
+    return p
+
+
+def group_counts(path: Path, group_by: str, where: dict) -> list[tuple[str, int]]:
+    """Cells per group_by level among the filtered cells, read from obs alone.
+
+    backed="r" leaves the counts matrix on disk, so this answers in well under a
+    second even on a 1.5 GB file and can run inside the request.
+    """
+    import anndata
+
+    obs = anndata.read_h5ad(str(path), backed="r").obs
+    mask = np.ones(len(obs), dtype=bool)
+    for col, val in where.items():
+        if col not in obs.columns:
+            raise HTTPException(400, f"No obs column {col!r} in the file")
+        mask &= obs[col].astype(str).values == str(val)
+    if not mask.any():
+        raise HTTPException(400, "No cells match those filters")
+    if group_by not in obs.columns:
+        raise HTTPException(400, f"No obs column {group_by!r} in the file")
+    vals, counts = np.unique(obs[group_by].astype(str).values[mask], return_counts=True)
+    return [(str(v), int(c)) for v, c in zip(vals, counts)]
 
 
 def public(job: dict) -> dict:
@@ -156,18 +250,43 @@ def public(job: dict) -> dict:
 @app.get("/api/options")
 def options():
     return {
-        "contexts": [
-            {
-                "dataset": ds,
-                **meta,
-                "cell_line": CONTROLS[ds]["cell_line"],
-                "cells": [c["cell_id"] for c in CONTROLS[ds]["cells"]],
-            }
-            for ds, meta in CONTEXTS.items()
-        ],
+        "decoders": [{"name": n, "what": ud.DECODER_WHAT[n],
+                      "has_sample_cells": n in SAMPLE_DATASETS} for n in ud.ALL_DECODERS],
+        "sample_cells": {
+            ds: {"label": meta["label"], "cell_line": CONTROLS[ds]["cell_line"],
+                 "cells": [c["cell_id"] for c in CONTROLS[ds]["cells"]]}
+            for ds, meta in SAMPLE_DATASETS.items()
+        },
         "kg_genes": sorted(KG),
+        "data_dirs": [str(d) for d in DATA_DIRS],
         "device": str(cg.model.device),
     }
+
+
+@app.get("/api/files")
+def list_files():
+    """The .h5ad files under CELLGEMMA_DATA_DIR. Empty if it is unset; a path can
+    still be typed, and nothing outside what the user names is ever read."""
+    out, missing = [], []
+    for d in DATA_DIRS:
+        if not d.is_dir():
+            missing.append(str(d))
+            continue
+        for f in sorted(d.rglob("*.h5ad")):
+            st = f.stat()
+            out.append({"path": str(f), "name": f.name, "dir": str(f.parent),
+                        "size_mb": round(st.st_size / 1e6, 1), "mtime": st.st_mtime})
+    return {"data_dirs": [str(d) for d in DATA_DIRS], "missing_dirs": missing, "files": out}
+
+
+@app.get("/api/inspect")
+def inspect(path: str, gene_column: str = "", layer: str = ""):
+    """Cells, obs columns and per-decoder gene coverage. Reads obs/var only."""
+    f = checked_path(path)
+    try:
+        return ud.summarise_h5ad(str(f), gene_column or None, layer or None)
+    except (ValueError, KeyError, OSError) as e:
+        raise HTTPException(400, f"{type(e).__name__}: {e}")
 
 
 @app.get("/api/smiles")
@@ -182,23 +301,16 @@ def smiles_lookup(name: str):
 
 @app.post("/api/jobs")
 def create_job(body: JobIn):
-    if body.dataset not in CONTEXTS:
-        raise HTTPException(400, f"Unknown dataset {body.dataset!r}")
-    n_cells = len(CONTROLS[body.dataset]["cells"])
-    if body.cell_idx >= n_cells:
-        raise HTTPException(400, f"cell_idx must be below {n_cells}")
-    kind = CONTEXTS[body.dataset]["kind"]
-    job = {
-        "id": time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4],
-        "created": time.time(),
-        "status": "queued",
-        "dataset": body.dataset,
-        "kind": kind,
-        "cell_idx": body.cell_idx,
-        "cell_id": CONTROLS[body.dataset]["cells"][body.cell_idx]["cell_id"],
-        "max_new_tokens": body.max_new_tokens,
-        "tokens": 0,
-    }
+    """Queue one run, or one per --group-by level. Returns the runs created."""
+    if body.dataset not in ud.ALL_DECODERS:
+        raise HTTPException(400, f"Unknown decoder {body.dataset!r}")
+    kind = body.kind or ("drug" if body.dataset == "tahoe" else "knockdown")
+    if kind not in ("drug", "knockdown", "cytokine"):
+        raise HTTPException(400, f"kind must be drug, knockdown or cytokine, not {kind!r}")
+
+    shared = {"dataset": body.dataset, "kind": kind, "source": body.source,
+              "max_new_tokens": body.max_new_tokens, "tokens": 0}
+
     if kind == "drug":
         if not body.drug_name.strip() or body.concentration <= 0:
             raise HTTPException(400, "A drug needs a name and a concentration above zero")
@@ -208,25 +320,70 @@ def create_job(body: JobIn):
             smi = perturb.canonical_smiles(body.smiles)
         except ValueError as e:
             raise HTTPException(400, str(e))
-        job.update(drug_name=body.drug_name.strip(), smiles=smi,
-                   concentration=body.concentration, unit=body.unit)
-        default_label = f"{job['drug_name']} {body.concentration:g} {body.unit}"
+        shared.update(drug_name=body.drug_name.strip(), smiles=smi,
+                      concentration=body.concentration, unit=body.unit)
+        default_label = f"{shared['drug_name']} {body.concentration:g} {body.unit}"
     else:
         genes = [g.strip().upper() for g in body.genes if g.strip()]
         missing = [g for g in genes if g not in KG]
         if not genes or missing:
             raise HTTPException(400, f"No knowledge-graph sentence for: {', '.join(missing)}"
                                 if missing else "Add at least one gene")
-        job["genes"] = genes
-        default_label = " + ".join(genes) + " knockdown"
-    job["label"] = body.label.strip() or default_label
-    job["perturbation_text"] = perturbation_text(job)
-    with jobs_lock:
-        jobs[job["id"]] = job
-    cancel_flags[job["id"]] = threading.Event()
-    save_job(job)
-    work.put(job["id"])
-    return public(job)
+        shared["genes"] = genes
+        default_label = " + ".join(genes) + (" knockdown" if kind == "knockdown" else " cytokine")
+
+    if body.source == "sample":
+        if body.dataset not in SAMPLE_DATASETS:
+            raise HTTPException(400, f"No sample cells ship for the {body.dataset} decoder. "
+                                     f"Use your own .h5ad, or pick "
+                                     f"{' or '.join(SAMPLE_DATASETS)}.")
+        cells = CONTROLS[body.dataset]["cells"]
+        if body.cell_idx >= len(cells):
+            raise HTTPException(400, f"cell_idx must be below {len(cells)}")
+        variants = [{"cell_idx": body.cell_idx,
+                     "cell_id": cells[body.cell_idx]["cell_id"],
+                     "baseline_name": cells[body.cell_idx]["cell_id"]}]
+    elif body.source == "h5ad":
+        f = checked_path(body.h5ad)
+        base = {"h5ad": str(f), "where": dict(body.where), "gene_column": body.gene_column,
+                "layer": body.layer, "target_sum": body.target_sum}
+        if body.group_by:
+            levels = group_counts(f, body.group_by, body.where)
+            kept = [(v, c) for v, c in levels if c >= body.min_cells]
+            skipped = [{"group": v, "n_cells": c} for v, c in levels if c < body.min_cells]
+            if not kept:
+                raise HTTPException(400, f"Every {body.group_by} group is below min_cells="
+                                         f"{body.min_cells}: " +
+                                         ", ".join(f"{v} ({c})" for v, c in levels))
+            variants = [{**base, "where": {**base["where"], body.group_by: v},
+                         "group_by": body.group_by, "baseline_name": v,
+                         "n_cells_expected": c, "skipped_groups": skipped}
+                        for v, c in kept]
+        else:
+            variants = [{**base, "baseline_name": f.stem}]
+    else:
+        raise HTTPException(400, f"source must be sample or h5ad, not {body.source!r}")
+
+    created, now = [], time.time()
+    for i, var in enumerate(variants):
+        label = body.label.strip() or default_label
+        if len(variants) > 1:
+            label = f"{label} [{var['baseline_name']}]"
+        job = {
+            "id": time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4],
+            # Stagger so queued runs keep the order they were submitted in.
+            "created": now + i * 1e-3,
+            "status": "queued",
+            **shared, **var, "label": label,
+        }
+        job["perturbation_text"] = perturbation_text(job)
+        with jobs_lock:
+            jobs[job["id"]] = job
+        cancel_flags[job["id"]] = threading.Event()
+        save_job(job)
+        work.put(job["id"])
+        created.append(public(job))
+    return created
 
 
 @app.get("/api/jobs")
@@ -253,11 +410,15 @@ def cancel(job_id: str):
 
 def load_result(job: dict):
     d = RUNS / job["id"]
-    genes = CONTROLS[job["dataset"]]["genes"]
-    genes = [g.upper() for g in genes]
     lfc, expr, ctrl = (np.load(d / f"{n}.npy") for n in ("lfc", "expr", "control"))
+    if (d / "genes.json").exists():
+        genes = json.loads((d / "genes.json").read_text())
+        baseline = np.load(d / "baseline.npy")
+    else:  # runs saved before the gene order and baseline were written out
+        genes = [g.upper() for g in CONTROLS[job["dataset"]]["genes"]]
+        _, mean_deltas = decoder_for(job["dataset"])
+        _, _, baseline = cg.load_control_cell(job["dataset"], job["cell_idx"], mean_deltas)
     up, down = cg.parse_genes((d / "output.txt").read_text(), {g: i for i, g in enumerate(genes)})
-    _, _, baseline = cg.load_control_cell(job["dataset"], job["cell_idx"], DECODERS[job["dataset"]][1])
     return genes, lfc, expr, ctrl, up, down, baseline
 
 
