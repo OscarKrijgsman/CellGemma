@@ -251,6 +251,7 @@ def public(job: dict) -> dict:
 def options():
     return {
         "decoders": [{"name": n, "what": ud.DECODER_WHAT[n],
+                      "assay": ud.DECODER_ASSAY[n],
                       "has_sample_cells": n in SAMPLE_DATASETS} for n in ud.ALL_DECODERS],
         "sample_cells": {
             ds: {"label": meta["label"], "cell_line": CONTROLS[ds]["cell_line"],

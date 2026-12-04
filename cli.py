@@ -25,7 +25,7 @@ DECODERS = ud.DECODER_WHAT
 SAMPLE_CELL_DATASETS = ("tahoe", "k562")
 # Norman is CRISPR activation, not knockdown, but the model card documents only one
 # genetic format ("Gene knockdown:"). Say so rather than imply the text is right.
-ACTIVATION_DECODERS = ("norman",)
+ACTIVATION_DECODERS = tuple(d for d, a in ud.DECODER_ASSAY.items() if a == "crispra")
 
 
 def cmd_decoders(a):
@@ -276,5 +276,7 @@ def cmd_check(a):
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, KeyError) as e:
+    # OSError covers a corrupt or truncated .h5ad: h5py raises it from deep inside
+    # and the traceback says nothing the user can act on.
+    except (ValueError, KeyError, OSError) as e:
         raise SystemExit(f"error: {e.args[0] if e.args else e}")

@@ -70,24 +70,27 @@ class Baseline:
         return self.genes_found / len(self.genes)
 
 
-def _symbols(adata, gene_column=None) -> tuple[np.ndarray, str]:
-    """Gene symbols as uppercase strings, plus where they came from. Ensembl IDs in
-    var_names are a common h5ad shape, so look for a symbol column before giving up."""
+def _symbols(adata, gene_column=None) -> tuple[np.ndarray, str, str | None]:
+    """Gene symbols as uppercase strings, where they came from, and the var column
+    used (None for var_names). The web UI needs the bare column name to show which
+    one was picked; the display string is for printing. Ensembl IDs in var_names are
+    a common h5ad shape, so look for a symbol column before giving up."""
     if gene_column:
         if gene_column not in adata.var.columns:
             raise KeyError(f"var has no column {gene_column!r}; found {list(adata.var.columns)}")
-        return adata.var[gene_column].astype(str).str.upper().to_numpy(), f"var[{gene_column!r}]"
+        return (adata.var[gene_column].astype(str).str.upper().to_numpy(),
+                f"var[{gene_column!r}]", gene_column)
     names = adata.var_names.astype(str)
     if names.str.startswith(("ENSG", "ENSMUSG")).mean() > 0.5:
         for cand in ("gene_symbol", "gene_symbols", "gene_name", "gene_names", "symbol", "feature_name"):
             if cand in adata.var.columns:
                 return (adata.var[cand].astype(str).str.upper().to_numpy(),
-                        f"var[{cand!r}] (var_names are Ensembl IDs)")
+                        f"var[{cand!r}] (var_names are Ensembl IDs)", cand)
         raise ValueError(
             "var_names look like Ensembl IDs and no symbol column was found. "
             f"Pass --gene-column with one of: {list(adata.var.columns)}"
         )
-    return names.str.upper().to_numpy(), "var_names"
+    return names.str.upper().to_numpy(), "var_names", None
 
 
 def layer_names(adata) -> list[str]:
@@ -182,7 +185,7 @@ def load_h5ad_baselines(
 
     adata = anndata.read_h5ad(path)
     genes, mean_delta = dataset_genes(dataset)
-    symbols, _ = _symbols(adata, gene_column)
+    symbols, _, _ = _symbols(adata, gene_column)
     X, warnings = _counts_matrix(adata, layer)
     mask = _select(adata, obs_filter)
 
@@ -259,8 +262,21 @@ DECODER_WHAT = {
     "dong": "cytokines, PBMC subpopulations (Dong)",
     "tisch": "clinical treatments, tumour microenvironment (TISCH2)",
 }
+# What kind of perturbation each decoder was trained on. The UI warns on a clear
+# mismatch, and crispra is called out because the card documents no activation
+# wording: norman gets the knockdown format whether that is right or not.
+DECODER_ASSAY = {
+    "tahoe": "drug", "sciplex": "drug", "emeraldbay": "drug", "l1000": "drug",
+    "k562": "crispri", "hepg2": "crispri", "jurkat": "crispri", "rpe1": "crispri",
+    "vcc": "crispri", "norman": "crispra",
+    "parse": "cytokine", "dong": "cytokine", "tisch": "clinical",
+}
 ALL_DECODERS = tuple(DECODER_WHAT)
-MAX_LISTED_VALUES = 25
+assert set(DECODER_ASSAY) == set(DECODER_WHAT), "every decoder needs an assay"
+# Per obs column, the most frequent values to list. Every column gets some, because
+# the one worth filtering on is often the high-cardinality one: the K562 file holds
+# 2,058 distinct perturbations, and "perturbation=control" is the whole point of it.
+MAX_LISTED_VALUES = 50
 
 
 def summarise_h5ad(path, gene_column=None, layer=None) -> dict:
@@ -283,6 +299,7 @@ def summarise_h5ad(path, gene_column=None, layer=None) -> dict:
         "coverage": [],
         "symbols": None,
         "symbol_error": None,
+        "gene_column_used": gene_column,
         "warnings": [],
     }
     out["warnings"] = []
@@ -299,20 +316,25 @@ def summarise_h5ad(path, gene_column=None, layer=None) -> dict:
 
     for col in adata.obs.columns:
         vals = adata.obs[col].astype(str)
-        n_unique = int(vals.nunique())
-        entry = {"name": col, "n_unique": n_unique, "values": None}
-        if n_unique <= MAX_LISTED_VALUES:
-            entry["values"] = [{"value": str(k), "count": int(v)}
-                               for k, v in vals.value_counts().items()]
-        out["obs"].append(entry)
+        counts = vals.value_counts()
+        n_unique = int(len(counts))
+        out["obs"].append({
+            "name": col,
+            "n_unique": n_unique,
+            "truncated": n_unique > MAX_LISTED_VALUES,
+            "values": [{"value": str(k), "count": int(v)}
+                       for k, v in counts.head(MAX_LISTED_VALUES).items()],
+        })
 
     try:
-        symbols, source = _symbols(adata, gene_column)
+        symbols, source, column = _symbols(adata, gene_column)
     except ValueError as e:
         out["symbol_error"] = str(e)
         return out
 
-    out["symbols"] = {"source": source, "examples": [str(x) for x in symbols[:5]]}
+    out["gene_column_used"] = column
+    out["symbols"] = {"source": source, "column": column,
+                      "examples": [str(x) for x in symbols[:5]]}
     present = set(symbols)
     for ds in ALL_DECODERS:
         genes, _ = dataset_genes(ds)
@@ -330,12 +352,9 @@ def inspect_h5ad(path, gene_column=None, layer=None):
 
     print("\nobs columns (candidates for --group-by / --where):")
     for col in d["obs"]:
-        if col["values"] is None:
-            print(f"  {col['name']:28} {col['n_unique']:>5} values (too many to list)")
-            continue
         top = col["values"][:6]
         shown = ", ".join(f"{v['value']} ({v['count']:,})" for v in top)
-        more = f", +{col['n_unique'] - len(top)} more" if col["n_unique"] > len(top) else ""
+        more = f", +{col['n_unique'] - len(top):,} more" if col["n_unique"] > len(top) else ""
         print(f"  {col['name']:28} {col['n_unique']:>5} values: {shown}{more}")
 
     print(f"\nvar columns: {d['var_columns'] or 'none'}")

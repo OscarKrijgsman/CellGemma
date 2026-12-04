@@ -18,12 +18,17 @@
     <section class="card">
       <h2>New prediction</h2>
       <div class="tabs" role="tablist">
-        <button role="tab" data-ctx="tahoe" aria-selected="true">Drug</button>
-        <button role="tab" data-ctx="k562" aria-selected="false">Knockdown</button>
+        <button role="tab" data-kind="drug" aria-selected="true">Drug</button>
+        <button role="tab" data-kind="knockdown" aria-selected="false">Knockdown</button>
+        <button role="tab" data-kind="cytokine" aria-selected="false">Cytokine</button>
       </div>
+
+      <label>Decoder
+        <select id="decoder"></select>
+      </label>
       <p class="ctx-note" id="ctx-note"></p>
 
-      <form id="form-drug" data-ctx="tahoe">
+      <form id="form-drug" data-kind="drug">
         <label>Drug name
           <div class="row">
             <input name="drug_name" required placeholder="e.g. Panobinostat" autocomplete="off">
@@ -43,8 +48,8 @@
         </div>
       </form>
 
-      <form id="form-kd" data-ctx="k562" hidden>
-        <label>Genes to knock down
+      <form id="form-genes" data-kind="knockdown cytokine" hidden>
+        <label id="gene-label">Genes to knock down
           <div class="row">
             <input id="gene-input" list="kg-genes" placeholder="e.g. MYC" autocomplete="off" spellcheck="false">
             <button type="button" id="add-gene" class="ghost">Add</button>
@@ -52,17 +57,72 @@
         </label>
         <datalist id="kg-genes"></datalist>
         <ul class="chips" id="gene-chips"></ul>
-        <p class="hint">Two or more genes = combinatorial knockdown.</p>
+        <p class="hint" id="gene-hint">Two or more genes = combinatorial knockdown.</p>
       </form>
+
+      <fieldset class="baseline">
+        <legend>Baseline cells</legend>
+        <div class="seg">
+          <label><input type="radio" name="source" value="sample" checked> Shipped sample cells</label>
+          <label><input type="radio" name="source" value="h5ad"> My own .h5ad</label>
+        </div>
+
+        <div id="src-sample">
+          <label>Control cell
+            <div class="row">
+              <select id="cell"></select>
+              <button type="button" id="random-cell" class="ghost">Random</button>
+            </div>
+          </label>
+        </div>
+
+        <div id="src-h5ad" hidden>
+          <label>File
+            <div class="row">
+              <select id="h5ad-file"></select>
+              <button type="button" id="inspect" class="ghost">Inspect</button>
+            </div>
+          </label>
+          <label>Or type a path
+            <input id="h5ad-path" placeholder="/path/to/cells.h5ad" spellcheck="false" autocomplete="off">
+          </label>
+          <p class="hint" id="h5ad-hint"></p>
+          <div class="insp" id="insp" hidden></div>
+
+          <div id="h5ad-opts" hidden>
+            <label>Keep only cells where
+              <div class="row">
+                <select id="where-col"></select>
+                <input id="where-val" list="where-vals" placeholder="value" autocomplete="off" spellcheck="false">
+                <datalist id="where-vals"></datalist>
+                <button type="button" id="add-where" class="ghost">Add</button>
+              </div>
+            </label>
+            <ul class="chips" id="where-chips"></ul>
+            <label>One run per level of
+              <select id="group-by"><option value="">nothing: a single baseline</option></select>
+            </label>
+            <label id="min-cells-wrap" hidden>Skip groups smaller than
+              <input id="min-cells" type="number" min="1" step="1" value="10">
+            </label>
+            <details class="advanced">
+              <summary>Preprocessing</summary>
+              <label>Gene symbols from
+                <select id="gene-column"><option value="">detected automatically</option></select>
+              </label>
+              <label>Raw counts in
+                <select id="layer"><option value="">X</option></select>
+              </label>
+              <label>Library-size target
+                <input id="target-sum" type="number" step="any" min="0" placeholder="measured, or your cells' median">
+              </label>
+            </details>
+          </div>
+        </div>
+      </fieldset>
 
       <details class="advanced">
         <summary>Options</summary>
-        <label>Control cell
-          <div class="row">
-            <select id="cell"></select>
-            <button type="button" id="random-cell" class="ghost">Random</button>
-          </div>
-        </label>
         <label>Token limit
           <select id="max-tokens">
             <option value="8192" selected>8,192: full prediction (up to ~15 min)</option>
@@ -138,7 +198,7 @@
   <section class="card" data-f="compare" hidden>
     <div class="title-row">
       <h3>Compare with another run</h3>
-      <select data-f="compare-with"><option value="">Choose a finished run on the same cells&hellip;</option></select>
+      <select data-f="compare-with"><option value="">Choose a finished run on the same baseline&hellip;</option></select>
     </div>
     <div class="plot-wrap" data-f="cmp-wrap" hidden><canvas data-f="cmp"></canvas><div class="tip" hidden></div></div>
     <p class="caption" data-f="cmp-caption"></p>

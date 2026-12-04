@@ -1,7 +1,10 @@
 "use strict";
 
 const $ = (sel, root = document) => root.querySelector(sel);
-const state = { options: null, ctx: "tahoe", genes: [], runs: [], selected: null, results: {} };
+const state = {
+  options: null, genes: [], runs: [], selected: null, results: {},
+  kind: "drug", decoder: "tahoe", source: "sample", insp: null, where: {},
+};
 
 async function api(path, opts = {}) {
   const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
@@ -140,59 +143,254 @@ const fmtTick = (v) => (Math.abs(v) >= 10 || v === 0 ? String(Math.round(v * 10)
 
 /* ---------- new-prediction form ---------- */
 
-function ctxInfo(ds = state.ctx) { return state.options.contexts.find((c) => c.dataset === ds); }
+const decInfo = (n = state.decoder) => state.options.decoders.find((d) => d.name === n);
+const sampleInfo = (n = state.decoder) => state.options.sample_cells[n];
 
-function setCtx(ds) {
-  state.ctx = ds;
-  for (const b of document.querySelectorAll(".tabs button")) b.setAttribute("aria-selected", b.dataset.ctx === ds);
-  for (const f of document.querySelectorAll("form[data-ctx]")) f.hidden = f.dataset.ctx !== ds;
-  const c = ctxInfo();
-  $("#ctx-note").textContent = c.kind === "drug"
-    ? `Small molecule on ${c.cell_line} lung cancer cells, decoded with the Tahoe drug-screen decoder.`
-    : `CRISPRi knockdown in ${c.cell_line} cells, decoded with the K562 Perturb-seq decoder.`;
-  $("#cell").innerHTML = c.cells.map((id, i) => `<option value="${i}">Cell ${i + 1} of ${c.cells.length} (${id})</option>`).join("");
-  $("#form-error").textContent = "";
+const KIND_ASSAYS = { drug: ["drug"], knockdown: ["crispri", "crispra"], cytokine: ["cytokine"] };
+const KIND_LABEL = { drug: "Drug", knockdown: "Knockdown", cytokine: "Cytokine" };
+
+function formError(msg, cls = "error") {
+  const el = $("#form-error");
+  el.textContent = msg;
+  el.className = msg ? cls : "error";
+}
+
+/* A run's baseline, as text and as an identity. Two runs are only "on the same
+   cells" if every input to the baseline matches, not just the decoder. */
+function baselineText(job) {
+  if (job.source !== "h5ad") return `control cell ${(job.cell_idx ?? 0) + 1}`;
+  const w = Object.entries(job.where || {}).map(([k, v]) => `${k}=${v}`).join(", ");
+  return `${job.baseline_name}${w ? ` where ${w}` : ""}`;
+}
+
+function baselineKey(job) {
+  return job.source === "h5ad"
+    ? ["h5ad", job.dataset, job.h5ad, JSON.stringify(job.where || {}), job.layer || "", job.gene_column || ""].join("|")
+    : ["sample", job.dataset, job.cell_idx].join("|");
+}
+
+function setKind(kind) {
+  state.kind = kind;
+  for (const b of document.querySelectorAll(".tabs button")) b.setAttribute("aria-selected", b.dataset.kind === kind);
+  for (const f of document.querySelectorAll("form[data-kind]")) f.hidden = !f.dataset.kind.split(" ").includes(kind);
+  if (kind !== "drug") {
+    $("#gene-label").firstChild.nodeValue = kind === "knockdown" ? "Genes to knock down" : "Cytokines, by gene name";
+    $("#gene-hint").textContent = kind === "knockdown"
+      ? "Two or more genes = combinatorial knockdown."
+      : "A cytokine is named by its gene, e.g. IFNG. Several are sent together.";
+  }
+  renderNote();
+}
+
+function setDecoder(name) {
+  state.decoder = name;
+  $("#decoder").value = name;
+  renderNote();
+  setSource(state.source);
+  if (state.insp) renderInsp();  // coverage is per decoder
+}
+
+function renderNote() {
+  const d = decInfo(), fits = KIND_ASSAYS[state.kind].includes(d.assay);
+  const bits = [`${d.what}.`];
+  if (!fits && d.assay !== "clinical") {
+    bits.push(`It was trained on ${d.assay} perturbations, so a ${state.kind} prompt is outside what it saw;`
+      + ` decoders do not transfer across assays.`);
+  }
+  if (d.assay === "crispra" && state.kind === "knockdown") {
+    bits.push(`This is an activation screen, but the prompt still says "Gene knockdown:" —`
+      + ` the model card documents no activation wording, so that is a guess.`);
+  }
+  if (!d.has_sample_cells) bits.push(`No sample cells ship for it, so it needs your own .h5ad.`);
+  $("#ctx-note").textContent = bits.join(" ");
+  updateSubmitLabel();
+}
+
+function setSource(src) {
+  const d = decInfo();
+  if (src === "sample" && !d.has_sample_cells) src = "h5ad";
+  state.source = src;
+  for (const r of document.querySelectorAll("input[name=source]")) {
+    r.checked = r.value === src;
+    if (r.value === "sample") r.disabled = !d.has_sample_cells;
+  }
+  $("#src-sample").hidden = src !== "sample";
+  $("#src-h5ad").hidden = src !== "h5ad";
+  if (src === "sample") fillCells();
+  updateSubmitLabel();
+}
+
+function fillCells() {
+  const c = sampleInfo();
+  if (!c) return;
+  $("#cell").innerHTML = c.cells
+    .map((id, i) => `<option value="${i}">Cell ${i + 1} of ${c.cells.length} (${esc(id)})</option>`).join("");
+}
+
+function updateSubmitLabel() {
+  const btn = $("#submit");
+  if (state.source !== "h5ad" || !$("#group-by").value) {
+    btn.textContent = "Queue prediction";
+    btn.disabled = false;
+    return;
+  }
+  const n = groupCount();
+  // Saying "Queue prediction" when no group qualifies would promise a run the
+  // server is about to refuse.
+  btn.disabled = n === 0;
+  btn.textContent = n === 0
+    ? `No ${$("#group-by").value} group has that many cells`
+    : n === 1 ? "Queue prediction" : `Queue ${n} predictions`;
+}
+
+/* How many runs the current group-by would create, counted from the obs values the
+   summary already carries, so the button can say so before anything is submitted. */
+function groupCount() {
+  const col = $("#group-by").value;
+  if (!col || !state.insp) return 1;
+  const entry = state.insp.obs.find((c) => c.name === col);
+  if (!entry?.values.length || entry.truncated) return 1;
+  const min = +$("#min-cells").value || 1;
+  // A where filter on another column can only shrink each group, so this is a ceiling.
+  return entry.values.filter((v) => v.count >= min).length;
+}
+
+async function loadFiles() {
+  const r = await api("/api/files");
+  const opts = r.files
+    .map((f) => `<option value="${esc(f.path)}">${esc(f.name)} · ${f.size_mb} MB</option>`).join("");
+  $("#h5ad-file").innerHTML =
+    `<option value="">${r.files.length ? "choose a file…" : "nothing found"}</option>` + opts;
+  $("#h5ad-hint").textContent = !r.data_dirs.length
+    ? "Set CELLGEMMA_DATA_DIR to list files here, or type a full path below."
+    : `${r.files.length} .h5ad file${r.files.length === 1 ? "" : "s"} under ${r.data_dirs.join(", ")}.`
+      + (r.missing_dirs.length ? ` Missing: ${r.missing_dirs.join(", ")}.` : "");
+}
+
+const chosenPath = () => $("#h5ad-path").value.trim() || $("#h5ad-file").value;
+
+async function doInspect() {
+  const path = chosenPath();
+  if (!path) { formError("Pick a file or type a path first."); return; }
+  const btn = $("#inspect");
+  btn.disabled = true; btn.textContent = "Reading…";
+  try {
+    const q = new URLSearchParams({ path });
+    if ($("#gene-column").value) q.set("gene_column", $("#gene-column").value);
+    if ($("#layer").value) q.set("layer", $("#layer").value);
+    const d = await api(`/api/inspect?${q}`);
+    if (d.path !== state.insp?.path) state.where = {};  // filters belong to one file
+    state.insp = d;
+    renderInsp();
+    formError("");
+  } catch (e) {
+    state.insp = null;
+    $("#insp").hidden = true;
+    $("#h5ad-opts").hidden = true;
+    formError(e.message);
+  } finally {
+    btn.disabled = false; btn.textContent = "Inspect";
+  }
+}
+
+function renderInsp() {
+  const d = state.insp;
+  if (!d) { $("#insp").hidden = true; $("#h5ad-opts").hidden = true; return; }
+  const cov = d.coverage.find((c) => c.decoder === state.decoder);
+  const lines = [`<b>${fmtNum(d.n_obs)}</b> cells × <b>${fmtNum(d.n_vars)}</b> genes`];
+  lines.push(d.symbols
+    ? `gene symbols from <code>${esc(d.symbols.source)}</code>: ${esc(d.symbols.examples.slice(0, 3).join(", "))}…`
+    : `<span class="warn">${esc(d.symbol_error)}</span>`);
+  if (cov) {
+    lines.push(`<b>${(cov.fraction * 100).toFixed(1)}%</b> of the ${esc(state.decoder)} decoder's `
+      + `${fmtNum(cov.total)} genes are present`
+      + (cov.fraction < 0.5 ? ` <span class="warn">— low. Check the species and the symbol column.</span>` : ""));
+  }
+  $("#insp").innerHTML = lines.map((l) => `<div>${l}</div>`).join("")
+    + (d.warnings.length ? `<ul class="warns">${d.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : "");
+  $("#insp").hidden = false;
+
+  // Any non-constant column can be filtered on, high-cardinality ones included: the
+  // value is typed, with the most frequent offered as suggestions.
+  const filterable = d.obs.filter((c) => c.n_unique > 1);
+  $("#where-col").innerHTML = filterable.length
+    ? filterable.map((c) => `<option value="${esc(c.name)}">${esc(c.name)} (${fmtNum(c.n_unique)})</option>`).join("")
+    : `<option value="">every column holds a single value</option>`;
+  // Grouping makes one run per level, so it needs the complete, short value list.
+  const groupable = filterable.filter((c) => !c.truncated && c.n_unique <= 24);
+  $("#group-by").innerHTML = `<option value="">nothing: a single baseline</option>`
+    + groupable.map((c) => `<option value="${esc(c.name)}">${esc(c.name)} — ${c.n_unique} groups</option>`).join("");
+  $("#gene-column").innerHTML = `<option value="">detected automatically</option>`
+    + d.var_columns.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
+  $("#layer").innerHTML = `<option value="">X</option>`
+    + d.layers.map((l) => `<option value="${esc(l)}">${esc(l)}</option>`).join("");
+  $("#gene-column").value = d.gene_column_used || "";
+  $("#h5ad-opts").hidden = false;
+  fillWhereValues();
+  renderWhere();
+}
+
+function fillWhereValues() {
+  const col = state.insp?.obs.find((c) => c.name === $("#where-col").value);
+  $("#where-vals").innerHTML = (col?.values || [])
+    .map((v) => `<option value="${esc(v.value)}" label="${fmtNum(v.count)} cells"></option>`).join("");
+  const w = $("#where-val");
+  w.value = "";
+  w.placeholder = col && col.truncated
+    ? `one of ${fmtNum(col.n_unique)} values`
+    : "value";
+}
+
+function renderWhere() {
+  $("#where-chips").innerHTML = Object.entries(state.where).map(([k, v]) =>
+    `<li>${esc(k)}=${esc(v)}<button type="button" data-w="${esc(k)}" aria-label="Remove ${esc(k)}">&times;</button></li>`).join("");
+  $("#min-cells-wrap").hidden = !$("#group-by").value;
+  updateSubmitLabel();
 }
 
 function renderChips() {
-  $("#gene-chips").innerHTML = state.genes.map((g) => `<li>${g}<button type="button" data-g="${g}" aria-label="Remove ${g}">&times;</button></li>`).join("");
+  $("#gene-chips").innerHTML = state.genes.map((g) =>
+    `<li>${g}<button type="button" data-g="${g}" aria-label="Remove ${g}">&times;</button></li>`).join("");
 }
 
 function addGene() {
   const g = $("#gene-input").value.trim().toUpperCase();
   if (!g) return;
-  if (!state.kgSet.has(g)) { $("#form-error").textContent = `${g} has no knowledge-graph entry, so the model can't take it as a knockdown.`; return; }
+  if (!state.kgSet.has(g)) {
+    formError(`${g} has no knowledge-graph entry, so the model cannot take it as a perturbation.`);
+    return;
+  }
   if (!state.genes.includes(g)) state.genes.push(g);
   $("#gene-input").value = "";
-  $("#form-error").textContent = "";
+  formError("");
   renderChips();
 }
 
 async function lookupSmiles() {
   const name = $("#form-drug [name=drug_name]").value.trim();
-  if (!name) { $("#form-error").textContent = "Type a drug name first."; return; }
+  if (!name) { formError("Type a drug name first."); return; }
   const btn = $("#lookup");
   btn.disabled = true; btn.textContent = "Looking up…";
   try {
     const r = await api(`/api/smiles?name=${encodeURIComponent(name)}`);
     $("#form-drug [name=smiles]").value = r.smiles;
-    $("#form-error").textContent = "";
+    formError("");
   } catch (e) {
-    $("#form-error").textContent = e.message;
+    formError(e.message);
   } finally {
     btn.disabled = false; btn.textContent = "Look up SMILES";
   }
 }
 
 async function submit() {
-  const c = ctxInfo();
   const body = {
-    dataset: c.dataset,
-    cell_idx: +$("#cell").value,
+    dataset: state.decoder,
+    kind: state.kind,
+    source: state.source,
     max_new_tokens: +$("#max-tokens").value,
     label: $("#label").value,
   };
-  if (c.kind === "drug") {
+  if (state.kind === "drug") {
     const f = $("#form-drug");
     if (!f.reportValidity()) return;
     Object.assign(body, {
@@ -201,20 +399,36 @@ async function submit() {
     });
   } else {
     if ($("#gene-input").value.trim()) addGene();
-    if (!state.genes.length) { $("#form-error").textContent = "Add at least one gene."; return; }
+    if (!state.genes.length) { formError("Add at least one gene."); return; }
     body.genes = state.genes;
+  }
+  if (state.source === "sample") {
+    body.cell_idx = +$("#cell").value;
+  } else {
+    const path = chosenPath();
+    if (!path) { formError("Pick an .h5ad file, or type a path."); return; }
+    Object.assign(body, {
+      h5ad: path,
+      where: state.where,
+      group_by: $("#group-by").value,
+      min_cells: +$("#min-cells").value || 10,
+      gene_column: $("#gene-column").value,
+      layer: $("#layer").value,
+      target_sum: $("#target-sum").value ? +$("#target-sum").value : null,
+    });
   }
   $("#submit").disabled = true;
   try {
-    const job = await api("/api/jobs", { method: "POST", body: JSON.stringify(body) });
-    $("#form-error").textContent = "";
+    const created = await api("/api/jobs", { method: "POST", body: JSON.stringify(body) });
     $("#label").value = "";
+    formError(created.length > 1 ? `Queued ${created.length} runs, one per ${body.group_by}.` : "", "ok");
     await refreshRuns();
-    select(job.id);
+    select(created[0].id);
   } catch (e) {
-    $("#form-error").textContent = e.message;
+    formError(e.message);
   } finally {
     $("#submit").disabled = false;
+    updateSubmitLabel();
   }
 }
 
@@ -229,7 +443,7 @@ async function refreshRuns() {
     <li><button data-id="${j.id}" aria-current="${j.id === state.selected}">
       <span class="name">${esc(j.label)}</span>
       <span class="status ${j.status}">${j.status === "running" ? `${Math.round((100 * j.tokens) / j.max_new_tokens)}%` : STATUS_TEXT[j.status]}</span>
-      <span class="when">${ctxInfo(j.dataset).cell_line} · ${fmtWhen(j.created)}</span>
+      <span class="when">${esc(j.dataset)} · ${esc(baselineText(j))} · ${fmtWhen(j.created)}</span>
     </button></li>`).join("");
   if (state.selected) updateDetail();
 }
@@ -257,9 +471,15 @@ function updateDetail() {
   const v = state.view, job = state.runs.find((j) => j.id === v?.id);
   if (!job) return;
   const { f, main } = v;
-  const c = ctxInfo(job.dataset);
   f("label").textContent = job.label;
-  f("meta").textContent = `${c.kind === "drug" ? "Drug" : "Knockdown"} on ${c.cell_line} · control cell ${job.cell_idx + 1} · token limit ${fmtNum(job.max_new_tokens)} · ${fmtWhen(job.created)}`;
+  const parts = [`${KIND_LABEL[job.kind] ?? job.kind} · ${job.dataset} decoder · ${baselineText(job)}`];
+  if (job.source === "h5ad" && job.n_cells) {
+    parts.push(`${fmtNum(job.n_cells)} cells pooled`
+      + (job.coverage != null ? `, ${(job.coverage * 100).toFixed(1)}% of the decoder's genes present` : "")
+      + (job.target_sum != null ? `, normalised to ${fmtNum(Math.round(job.target_sum))}` : ""));
+  }
+  parts.push(`token limit ${fmtNum(job.max_new_tokens)}`, fmtWhen(job.created));
+  f("meta").textContent = parts.join(" · ");
   f("ptext").textContent = job.perturbation_text;
   main.querySelector('[data-a="cancel"]').hidden = !["queued", "running"].includes(job.status);
   f("error").textContent = job.status === "failed" ? job.error : job.status === "cancelled" ? "Cancelled." : "";
@@ -372,14 +592,16 @@ function setupCompare(job) {
   v.f("compare").hidden = false;
   if (!others.length) {
     sel.disabled = true;
-    v.f("cmp-caption").textContent = `No other finished run on ${ctxInfo(job.dataset).cell_line} cells yet. Queue a second perturbation to compare.`;
+    v.f("cmp-caption").textContent = `No other finished run on the ${job.dataset} decoder yet. Queue a second perturbation to compare.`;
     return;
   }
   const current = sel.value;
   sel.disabled = false;
   v.f("cmp-caption").textContent = current ? v.f("cmp-caption").textContent : "";
-  sel.innerHTML = `<option value="">Choose a finished run on the same cells…</option>`
-    + others.map((j) => `<option value="${j.id}">${esc(j.label)} (${fmtWhen(j.created)})</option>`).join("");
+  sel.innerHTML = `<option value="">Choose a finished run on the same decoder…</option>`
+    + others.map((j) => `<option value="${j.id}">${esc(j.label)}`
+        + `${baselineKey(j) === baselineKey(job) ? "" : ` — ${esc(baselineText(j))}`}`
+        + ` (${fmtWhen(j.created)})</option>`).join("");
   sel.value = current;
   sel.onchange = () => drawCompare(job, sel.value);
 }
@@ -403,9 +625,11 @@ async function drawCompare(job, otherId) {
     xLabel: `LFC: ${job.label}`, yLabel: `LFC: ${other.label}`, labels: [], focus: null,
     tipText: (i) => `<b>${a.genes[i]}</b>${esc(job.label)}: ${a.lfc[i].toFixed(3)}<br>${esc(other.label)}: ${b.lfc[i].toFixed(3)}`,
   });
-  const sameCell = job.cell_idx === other.cell_idx;
+  const sameCell = baselineKey(job) === baselineKey(other);
   v.f("cmp-caption").textContent = `Pearson r of predicted LFC across all ${fmtNum(n)} genes: ${pearson(a.lfc, b.lfc).toFixed(2)}`
-    + (sameCell ? `, partly because both runs start from the same control cell and the same dataset-wide mean shift (the grey line along the diagonal)` : "")
+    + (sameCell
+        ? `, partly because both runs start from the same baseline and the same dataset-wide mean shift (the grey line along the diagonal)`
+        : `. These two runs use different baselines, so some of the difference is the starting cells, not the perturbation`)
     + `. On the part the model predicts beyond that mean shift: r = ${pearson(a.residual, b.residual).toFixed(2)}. `
     + `Coloured dots are this run's top 50 calls in each direction. `
     + `Each run is one sample from the model (temperature 0.7), so two runs of the same input won't reach r = 1.`;
@@ -428,19 +652,62 @@ async function init() {
   state.kgSet = new Set(state.options.kg_genes);
   $("#device").textContent = state.options.device.startsWith("mps") ? "the Mac GPU" : state.options.device;
   $("#kg-genes").innerHTML = state.options.kg_genes.map((g) => `<option value="${g}">`).join("");
-  document.querySelectorAll(".tabs button").forEach((b) => (b.onclick = () => setCtx(b.dataset.ctx)));
+  $("#decoder").innerHTML = state.options.decoders
+    .map((d) => `<option value="${d.name}">${d.name}${d.has_sample_cells ? " \u2014 sample cells included" : ""}</option>`)
+    .join("");
+  document.querySelectorAll(".tabs button").forEach((b) => (b.onclick = () => setKind(b.dataset.kind)));
+  $("#decoder").onchange = () => setDecoder($("#decoder").value);
+  for (const r of document.querySelectorAll("input[name=source]")) r.onchange = () => setSource(r.value);
+  $("#inspect").onclick = doInspect;
+  $("#h5ad-file").onchange = () => { $("#h5ad-path").value = ""; if ($("#h5ad-file").value) doInspect(); };
+  $("#h5ad-path").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); doInspect(); } };
+  $("#where-col").onchange = fillWhereValues;
+  const addWhere = () => {
+    const col = $("#where-col").value, val = $("#where-val").value.trim();
+    if (!col) return;
+    if (!val) { formError("Type the value to keep, or pick one of the suggestions."); return; }
+    const known = state.insp?.obs.find((c) => c.name === col);
+    // A typo here surfaces as "no cells match" only once the run starts, so catch it now.
+    if (known && !known.truncated && !known.values.some((v) => v.value === val)) {
+      formError(`${col} has no value ${val}. It holds: `
+        + known.values.slice(0, 6).map((v) => v.value).join(", ")
+        + (known.n_unique > 6 ? "…" : ""));
+      return;
+    }
+    state.where = { ...state.where, [col]: val };
+    $("#where-val").value = "";
+    formError("");
+    renderWhere();
+  };
+  $("#add-where").onclick = addWhere;
+  $("#where-val").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); addWhere(); } };
+  $("#where-chips").onclick = (e) => {
+    const k = e.target.dataset.w;
+    if (!k) return;
+    const { [k]: _gone, ...rest } = state.where;
+    state.where = rest;
+    renderWhere();
+  };
+  $("#group-by").onchange = renderWhere;
+  $("#min-cells").oninput = updateSubmitLabel;
+  // These change how the file is read, so the summary has to be rebuilt.
+  $("#gene-column").onchange = doInspect;
+  $("#layer").onchange = doInspect;
   $("#lookup").onclick = lookupSmiles;
   $("#add-gene").onclick = addGene;
   $("#gene-input").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); addGene(); } };
   $("#gene-chips").onclick = (e) => {
     if (e.target.dataset.g) { state.genes = state.genes.filter((g) => g !== e.target.dataset.g); renderChips(); }
   };
-  $("#random-cell").onclick = () => ($("#cell").value = Math.floor(Math.random() * ctxInfo().cells.length));
+  $("#random-cell").onclick = () => ($("#cell").value = Math.floor(Math.random() * sampleInfo().cells.length));
   $("#submit").onclick = submit;
   $("#form-drug").onsubmit = (e) => { e.preventDefault(); submit(); };
   $("#runs").onclick = (e) => { const b = e.target.closest("button[data-id]"); if (b) select(b.dataset.id); };
   window.matchMedia("(prefers-color-scheme: dark)").onchange = () => { state.view?.ma?.draw(); state.view?.cmp?.draw(); };
-  setCtx("tahoe");
+  setDecoder("tahoe");
+  setKind("drug");
+  setSource("sample");
+  await loadFiles().catch((e) => ($("#h5ad-hint").textContent = `Could not list files: ${e.message}`));
   await refreshRuns();
   const fromHash = location.hash.slice(1);
   if (state.runs.some((j) => j.id === fromHash)) select(fromHash);
@@ -450,5 +717,13 @@ async function init() {
 }
 
 init().catch((e) => {
-  $("#detail").innerHTML = `<div class="placeholder"><p class="error">Could not reach the CellGemma server: ${esc(e.message)}</p></div>`;
+  // Report the cause, don't bury it. This used to blame the server for every
+  // failure, so a plain bug in this file read as "uvicorn is down".
+  console.error("CellGemma UI failed to start:", e);
+  const network = e instanceof TypeError || /Failed to fetch|NetworkError|HTTP \d/.test(e.message);
+  $("#detail").innerHTML = `<div class="placeholder"><p class="error">`
+    + (network
+        ? `Could not reach the CellGemma server: ${esc(e.message)}. Is uvicorn still running?`
+        : `The page failed to start: ${esc(e.message)}. See the browser console.`)
+    + `</p></div>`;
 });
