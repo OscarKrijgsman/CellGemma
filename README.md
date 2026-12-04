@@ -1,5 +1,7 @@
 # CellGemma on Apple Silicon
 
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 Runs Google DeepMind's [CellGemma](https://huggingface.co/google/cellgemma-e4b) on a Mac, using the GPU via PyTorch's MPS backend. CellGemma predicts how a cell's transcriptome responds to a perturbation (a drug, a CRISPR knockdown, a cytokine) and returns ranked up- and downregulated genes. A small dataset-specific decoder then turns that list into expression and log-fold-change vectors.
 
 ![What Google ships and what wraps it](docs/architecture.svg)
@@ -12,6 +14,32 @@ Four files:
 - `cellgemma.py` — the model card's pipeline, with a fix for an indentation error in its `ExpressionDecoder` docstring that stops the original from running, a progress counter because `generate()` is silent for minutes at a time, and hooks for cancelling a run.
 - `userdata.py` — reads your `.h5ad` and applies the card's preprocessing.
 - `app/` — a local web UI over the same pipeline.
+
+## Usage
+
+Two entry points over one pipeline. Neither loads the model until a prediction starts.
+
+```bash
+# what the 13 decoders are, and which assay each suits
+cli.py decoders
+
+# look at your file first: cells, gene symbols, decoder coverage. No model, seconds.
+cli.py inspect mydata.h5ad
+
+# predict a knockdown from your own cells
+cli.py predict -d k562 --h5ad mydata.h5ad --where perturbation=control --knockdown MYC
+
+# or drive the same thing from a browser
+python -m uvicorn app.server:app --port 8001
+```
+
+Prefix each with `HF_HUB_OFFLINE=1 .venv/bin/python -u` once set up. `--dry-run` prints the
+exact text the model would receive without loading it, and `--max-new-tokens 512` turns a
+15-minute run into a 1-minute look.
+
+[Run](#run) has the full CLI, [Web interface](#web-interface) the browser version, and
+[Using your own data](#using-your-own-data) covers `.h5ad` preprocessing, coverage and the
+decoder-per-assay rule.
 
 ## Requirements
 
