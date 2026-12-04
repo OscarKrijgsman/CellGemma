@@ -105,7 +105,18 @@ Measured on 2026-12-04:
 
 Generation runs at about 9.6 tokens/s. A prediction that runs to the 8,192-token cap takes close to 15 minutes, so plan on a few predictions an hour. That suits checking a handful of conditions, not scoring a library.
 
-Sampling is on (`temperature=0.7`, as the card recommends), so two runs of the same input give different lists. The top of the list is stable: a 64-token sample and the full Panobinostat run share MDM2, CA12, HSP90AA1 and H3-3B near the top. Lists can repeat a gene (the Panobinostat run had 4,096 entries for 3,543 genes); the card's `reconstruct` keeps the last entry for each gene.
+Sampling is on (`temperature=0.7`, as the card recommends), so two runs of the same input give different lists. Lists can repeat a gene (the Panobinostat run had 4,096 entries for 3,543 genes); the card's `reconstruct` keeps the last entry for each gene.
+
+**How much a run repeats itself.** MYC knockdown was run twice against an identical baseline, decoder and token cap:
+
+| | same input, run twice |
+|---|---|
+| Pearson r, raw LFC | 0.74 |
+| Pearson r, residual | 0.30 |
+| top-50 upregulated shared | 36 / 50 |
+| top-50 downregulated shared | 21 / 50 |
+
+**0.30 is therefore the ceiling for residual agreement, not a floor to improve on**, and comparing two different perturbations against it needs that in mind. Gene identity is much steadier than per-gene value: the same erythroid genes top both lists, while MYC's own predicted LFC moved from -0.355 to -0.106 between the two. Treat the ranked list as the output and single LFC values as noisy; for anything you would act on, run it two or three times and keep the genes that recur.
 
 ## Using your own data
 
@@ -149,6 +160,8 @@ Verify the preprocessing end to end at any time:
 ```
 
 It writes the shipped k562 control profiles back into an `.h5ad` as counts, runs them through the loader, and requires the published log1p values back exactly. Two mutations that must break it — counts moved onto the wrong gene names, and a doubled library-size target — have to be caught, so the check can't pass by accident.
+
+**Coverage is what a baseline is worth.** Of the five Replogle/Nadig/Norman files tested here, only `NormanWeissman2019_filtered.h5ad` keeps the full transcriptome (33,694 genes); the others are pre-filtered to about 9,000. Pseudobulked onto the `k562` decoder that is 93.8% of its gene space against 41.8%, and it shows in the result: MYC knockdown off the Norman controls recovers the expected erythroid programme (KLF1, ALAS2, HBG1/2, HBZ, GYPA/B, HEMGN, SLC25A37) and calls MYC itself down, where the same perturbation off a pre-filtered baseline surfaced one of those nine genes. Check the coverage figure before trusting a run.
 
 That check is synthetic by construction. The loader was also run against real raw data: the 10,691 control cells of `ReplogleWeissman2022_K562_essential.h5ad`, preprocessed from counts and compared with Google's own k562 control profile. Pearson r 0.999, Spearman 0.993, and 963 of the top 1,000 ranked genes shared, which is the part the prompt actually carries.
 

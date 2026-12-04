@@ -679,7 +679,9 @@ async function drawCompare(job, otherId) {
         : `. These two runs use different baselines, so some of the difference is the starting cells, not the perturbation`)
     + `. On the part the model predicts beyond that mean shift: r = ${pearson(a.residual, b.residual).toFixed(2)}. `
     + `Coloured dots are this run's top 50 calls in each direction. `
-    + `Each run is one sample from the model (temperature 0.7), so two runs of the same input won't reach r = 1.`;
+    + `Each run is one sample from the model (temperature 0.7). Measured on this setup, re-running one `
+    + `identical input gave residual r = 0.30 and shared 36 of its top 50 upregulated genes, so treat that `
+    + `as the ceiling rather than a floor.`;
 }
 
 function pearson(x, y) {
