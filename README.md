@@ -19,10 +19,12 @@ Tested on an M5 MacBook with 32 GB unified memory, macOS 27.2 and Python 3.15.2.
 ## Setup
 
 ```bash
-python3.15 -m venv .venv
+python3.14 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 HF_HUB_DISABLE_XET=1 .venv/bin/hf download google/cellgemma-e4b
 ```
+
+Python 3.14, not 3.15: h5py, which reads `.h5ad`, has no 3.15 wheel and would have to be compiled. Everything else works on either.
 
 The model is pinned to the GPU. With the model card's `device_map="auto"`, accelerate once offloaded layers to disk on this 32 GB Mac with half its memory free, which slows generation without any error; `cellgemma.py` now refuses to start if any layer lands off the GPU.
 
@@ -72,14 +74,50 @@ Sampling is on (`temperature=0.7`, as the card recommends), so two runs of the s
 
 ## Using your own data
 
-The card's prompt format is fixed, and the model degrades if you change it. Your baseline needs the same preprocessing as the training data:
+`userdata.py` builds baselines from your own `.h5ad`, which unlocks all 13 decoders instead of the two Google ships control cells for. It applies the model card's preprocessing in the card's order: pseudobulk raw counts, subset to the decoder's genes, library-size normalise, `log1p`.
 
-1. Pseudobulk raw counts, keep protein-coding genes, library-size normalise, `log1p`.
-2. Use uppercase HGNC symbols.
-3. Pick the decoder that matches your assay: `tahoe`, `sciplex`, `emeraldbay` or `l1000` for drugs; `k562`, `hepg2`, `jurkat`, `rpe1`, `vcc` or `norman` for CRISPR; `parse`, `dong` or `tisch` for cytokines and clinical samples. Decoders don't transfer across assays with different normalisation; bulk L1000 and single-cell are not interchangeable.
-4. Describe knockdowns and cytokines with the gene's sentence from `kg_sentences.json`, not the bare symbol.
+Start by looking at the file. This needs no model and takes seconds:
 
-`load_control_cell` currently reads the sample controls shipped with the model. Swapping in your own baseline means replacing that function.
+```bash
+.venv/bin/python userdata.py inspect mydata.h5ad
+```
+
+It prints the obs columns worth grouping or filtering on, where it found gene symbols, and what fraction of each decoder's gene space your file covers. Ensembl-indexed files are handled: it looks for a `gene_symbol`-style column, and `--gene-column` names one directly.
+
+Then build the baselines and check them before spending GPU time:
+
+```bash
+.venv/bin/python userdata.py check mydata.h5ad --dataset k562 \
+    --group-by cell_type --where treatment=DMSO --min-cells 50
+```
+
+One baseline per `--group-by` level, built only from cells matching every `--where`. It reports cells per group, genes expressed, and what share of counts landed in genes the decoder knows. A low share means a species or annotation mismatch.
+
+Run it with the same arguments plus a perturbation:
+
+```bash
+.venv/bin/python userdata.py predict mydata.h5ad --dataset k562 \
+    --group-by cell_type --where treatment=DMSO \
+    --perturbation "Drug name: Panobinostat
+Drug SMILES: Cc1[nH]c2ccccc2c1CCNCc1ccc(/C=C/C(=O)NO)cc1
+Concentration: 0.5 uM"
+```
+
+Each group writes a CSV of per-gene control, predicted expression and log-fold change, plus the raw output and an `.npy`. Format the perturbation exactly as the model card does, and describe knockdowns and cytokines with the gene's sentence from `kg_sentences.json`, never the bare symbol.
+
+**Pick the decoder that matches your assay**: `tahoe`, `sciplex`, `emeraldbay` or `l1000` for drugs; `k562`, `hepg2`, `jurkat`, `rpe1`, `vcc` or `norman` for CRISPR; `parse`, `dong` or `tisch` for cytokines and clinical samples. Decoders don't transfer across assays with different normalisation, so bulk L1000 and single-cell are not interchangeable.
+
+**One caveat on normalisation.** Each training dataset was normalised to its own median library size, which I measured from the shipped control cells: 1,543 for tahoe, 12,142 for k562. Those two are applied exactly. For the other 11 decoders no control cells ship, so the target can't be measured; the loader falls back to the median library size of your own cells, which is the same rule, and prints the number it used. Override it with `--target-sum`. This affects the decoder's output scale, not the gene ranking the model sees.
+
+Verify the preprocessing end to end at any time:
+
+```bash
+.venv/bin/python userdata.py selftest
+```
+
+It writes the shipped k562 control profiles back into an `.h5ad` as counts, runs them through the loader, and requires the published log1p values back exactly. Two mutations that must break it — counts moved onto the wrong gene names, and a doubled library-size target — have to be caught, so the check can't pass by accident.
+
+The web UI still uses the sample control cells only.
 
 CellGemma is a research model. Its predictions are hypotheses to test at the bench, not results.
 

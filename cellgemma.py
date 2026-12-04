@@ -209,14 +209,24 @@ def predict(
     perturbation_text: str,
     cell_idx: int = 0,
     max_new_tokens: int = 8192,
+    profile=None,
+    **generate_kwargs,
 ):
-    """Returns (text_output, predicted_expr, predicted_lfc) for one cell."""
+    """Returns (text_output, predicted_expr, predicted_lfc) for one cell.
+
+    profile: an optional (genes, control, baseline) triple, as userdata builds from
+    an .h5ad. Without it the baseline comes from the sample controls, which exist
+    only for tahoe and k562.
+    """
     decoder, mean_deltas = load_decoder(dataset)
-    genes, ctrl_expr, baseline = load_control_cell(
-        dataset, cell_idx, mean_deltas
-    )
+    if profile is None:
+        genes, ctrl_expr, baseline = load_control_cell(
+            dataset, cell_idx, mean_deltas
+        )
+    else:
+        genes, ctrl_expr, baseline = profile
     prompt = build_prompt(perturbation_text, genes, ctrl_expr, baseline)
-    text = generate(prompt, max_new_tokens=max_new_tokens)
+    text = generate(prompt, max_new_tokens=max_new_tokens, **generate_kwargs)
     predicted_expr, predicted_lfc = reconstruct(
         text, genes, ctrl_expr, baseline, decoder
     )
