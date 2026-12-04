@@ -1,6 +1,7 @@
 """CellGemma pipeline from the Hugging Face model card (google/cellgemma-e4b).
 
-Run directly for the card's two examples; app/server.py imports it for the web UI.
+A library, not an entry point: importing it loads 16 GB of weights. cli.py and
+app/server.py both drive it, and `cli.py examples` runs the card's two examples.
 """
 import time
 import json
@@ -231,30 +232,3 @@ def predict(
         text, genes, ctrl_expr, baseline, decoder
     )
     return text, predicted_expr, predicted_lfc
-
-
-if __name__ == "__main__":
-    import sys
-    print(f"device: {model.device}", flush=True)
-    runs = {
-        "panobinostat_tahoe": ("tahoe",
-            "Drug name: Panobinostat\n"
-            "Drug SMILES: Cc1[nH]c2ccccc2c1CCNCc1ccc(/C=C/C(=O)NO)cc1\n"
-            "Concentration: 0.5 uM"),
-        "myc_kd_k562": ("k562",
-            "Gene knockdown: " + load_hf_json("kg_sentences.json")["MYC"].strip()),
-    }
-    only = sys.argv[1:] or list(runs)
-    for name in only:
-        dataset, pert = runs[name]
-        t0 = time.time()
-        text, expr, lfc = predict(dataset, pert)
-        dt = time.time() - t0
-        n_up = sum(t.startswith("+") for t in text.split())
-        n_down = sum(t.startswith("-") for t in text.split())
-        with open(f"outputs/{name}.txt", "w") as f:
-            f.write(text)
-        np.save(f"outputs/{name}_lfc.npy", lfc)
-        print(f"[{name}] {dt:.0f}s  +{n_up}/-{n_down} genes  expr shape {expr.shape}  "
-              f"max|lfc| {np.abs(lfc).max():.3f}", flush=True)
-        print(f"  {text[:200]}...", flush=True)

@@ -10,8 +10,6 @@ import queue
 import threading
 import time
 import traceback
-import urllib.parse
-import urllib.request
 import uuid
 from pathlib import Path
 
@@ -20,11 +18,9 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from rdkit import Chem, RDLogger
 
 import cellgemma as cg
-
-RDLogger.DisableLog("rdApp.*")
+import perturb
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNS = ROOT / "runs"
@@ -47,13 +43,6 @@ work: "queue.Queue[str]" = queue.Queue()
 cancel_flags: dict[str, threading.Event] = {}
 
 
-def canonical_smiles(smiles: str) -> str:
-    mol = Chem.MolFromSmiles(smiles.strip())
-    if mol is None:
-        raise ValueError(f"RDKit could not parse SMILES: {smiles!r}")
-    return Chem.MolToSmiles(mol)
-
-
 def save_job(job: dict):
     d = RUNS / job["id"]
     d.mkdir(exist_ok=True)
@@ -71,14 +60,8 @@ def update(job_id: str, **fields):
 
 def perturbation_text(job: dict) -> str:
     if job["kind"] == "drug":
-        return (
-            f"Drug name: {job['drug_name']}\n"
-            f"Drug SMILES: {job['smiles']}\n"
-            f"Concentration: {job['concentration']:g} {job['unit']}"
-        )
-    # Combinations: one full "Gene knockdown:" entry per gene, in order (model card,
-    # Best Practices 4). The card does not show the separator; a newline is assumed.
-    return "\n".join(f"Gene knockdown: {KG[g].strip()}" for g in job["genes"])
+        return perturb.drug_text(job["drug_name"], job["smiles"], job["concentration"], job["unit"])
+    return perturb.knockdown_text(job["genes"])
 
 
 def run_job(job_id: str):
@@ -190,20 +173,11 @@ def options():
 @app.get("/api/smiles")
 def smiles_lookup(name: str):
     """Look a drug name up on PubChem (sends the name to NCBI) and return RDKit-canonical SMILES."""
-    url = (
-        "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/name/"
-        f"{urllib.parse.quote(name.strip())}/property/SMILES/JSON"
-    )
     try:
-        with urllib.request.urlopen(url, timeout=15) as r:
-            props = json.load(r)["PropertyTable"]["Properties"][0]
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            raise HTTPException(404, f"PubChem has no compound named {name!r}")
-        raise HTTPException(502, f"PubChem returned HTTP {e.code}")
-    except (urllib.error.URLError, TimeoutError) as e:
-        raise HTTPException(502, f"Could not reach PubChem: {e}")
-    return {"smiles": canonical_smiles(props["SMILES"]), "cid": props["CID"]}
+        smiles, cid = perturb.pubchem_smiles(name)
+    except perturb.PubChemError as e:
+        raise HTTPException(404 if "no compound" in str(e) else 502, str(e))
+    return {"smiles": smiles, "cid": cid}
 
 
 @app.post("/api/jobs")
@@ -231,7 +205,7 @@ def create_job(body: JobIn):
         if body.unit not in ("nM", "uM", "mM"):
             raise HTTPException(400, "Unit must be nM, uM or mM")
         try:
-            smi = canonical_smiles(body.smiles)
+            smi = perturb.canonical_smiles(body.smiles)
         except ValueError as e:
             raise HTTPException(400, str(e))
         job.update(drug_name=body.drug_name.strip(), smiles=smi,

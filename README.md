@@ -2,15 +2,16 @@
 
 Runs Google DeepMind's [CellGemma](https://huggingface.co/google/cellgemma-e4b) on a Mac, using the GPU via PyTorch's MPS backend. CellGemma predicts how a cell's transcriptome responds to a perturbation (a drug, a CRISPR knockdown, a cytokine) and returns ranked up- and downregulated genes. A small dataset-specific decoder then turns that list into expression and log-fold-change vectors.
 
-`cellgemma.py` is the pipeline from the model card, with three changes:
+Four files:
 
-- a fix for an indentation error in the card's `ExpressionDecoder` docstring, which stops the original from running;
-- a progress line every 500 generated tokens, because a prediction takes minutes and `generate()` prints nothing;
-- a `__main__` block that runs the card's two examples and saves the results to `outputs/`.
+- `cli.py` — the command line. Run predictions on your own data or the shipped sample cells.
+- `cellgemma.py` — the model card's pipeline, with a fix for an indentation error in its `ExpressionDecoder` docstring that stops the original from running, a progress counter because `generate()` is silent for minutes at a time, and hooks for cancelling a run.
+- `userdata.py` — reads your `.h5ad` and applies the card's preprocessing.
+- `app/` — a local web UI over the same pipeline.
 
 ## Requirements
 
-Tested on an M5 MacBook with 32 GB unified memory, macOS 27.2 and Python 3.15.2.
+Tested on an M5 MacBook with 32 GB unified memory, macOS 27.2 and Python 3.14.10.
 
 - **Memory:** the model is 8B parameters in bfloat16, about 16 GB. On 32 GB it fits, but close other heavy apps; the test runs pushed 5 GB into swap with a VM and Excel open. 16 GB machines won't hold it.
 - **Disk:** 15.6 GB for the weights in `~/.cache/huggingface`.
@@ -32,10 +33,32 @@ The model is pinned to the GPU. With the model card's `device_map="auto"`, accel
 
 ## Run
 
+`cli.py` is the entry point. Everything goes through it, and nothing loads the model until a prediction actually starts.
+
 ```bash
-HF_HUB_OFFLINE=1 .venv/bin/python -u cellgemma.py                     # both examples
-HF_HUB_OFFLINE=1 .venv/bin/python -u cellgemma.py myc_kd_k562         # one example
+HF_HUB_OFFLINE=1 .venv/bin/python -u cli.py decoders       # the 13 decoders, and what each is for
+HF_HUB_OFFLINE=1 .venv/bin/python -u cli.py examples myc   # the model card's own example
 ```
+
+A prediction names a decoder, a baseline and a perturbation:
+
+```bash
+# knockdown on a shipped sample cell
+cli.py predict -d k562 --sample-cell 0 --knockdown MYC
+
+# combination: repeat the flag
+cli.py predict -d k562 --knockdown MYC --knockdown MAX
+
+# drug, with SMILES fetched from PubChem by name
+cli.py predict -d tahoe --sample-cell 0 --drug Panobinostat --conc 0.5uM
+
+# your own cells
+cli.py predict -d k562 --h5ad mydata.h5ad --where perturbation=control --knockdown MYC
+```
+
+`--smiles` skips the PubChem lookup, `--cytokine GENE` and `--perturbation TEXT` cover the other formats, and `--dry-run` prints the exact text the model would receive without loading it. Use `--max-new-tokens 512` for a one-minute look instead of the full 8,192.
+
+Each run writes `<decoder>_<baseline>.csv` (per-gene control, predicted expression, log-fold change), the raw `+GENE/-GENE` output and an `.npy` to `--out-dir` (default `outputs/`).
 
 Keep `-u` and don't pipe the output through `tail` or `grep`. Buffered output makes a working run look hung for its whole duration.
 
@@ -74,12 +97,12 @@ Sampling is on (`temperature=0.7`, as the card recommends), so two runs of the s
 
 ## Using your own data
 
-`userdata.py` builds baselines from your own `.h5ad`, which unlocks all 13 decoders instead of the two Google ships control cells for. It applies the model card's preprocessing in the card's order: pseudobulk raw counts, subset to the decoder's genes, library-size normalise, `log1p`.
+`cli.py` builds baselines from your own `.h5ad`, which unlocks all 13 decoders instead of the two Google ships control cells for. It applies the model card's preprocessing in the card's order: pseudobulk raw counts, subset to the decoder's genes, library-size normalise, `log1p`.
 
 Start by looking at the file. This needs no model and takes seconds:
 
 ```bash
-.venv/bin/python userdata.py inspect mydata.h5ad
+.venv/bin/python cli.py inspect mydata.h5ad
 ```
 
 It prints the obs columns worth grouping or filtering on, where it found gene symbols, and what fraction of each decoder's gene space your file covers. Ensembl-indexed files are handled: it looks for a `gene_symbol`-style column, and `--gene-column` names one directly.
@@ -87,23 +110,21 @@ It prints the obs columns worth grouping or filtering on, where it found gene sy
 Then build the baselines and check them before spending GPU time:
 
 ```bash
-.venv/bin/python userdata.py check mydata.h5ad --dataset k562 \
+.venv/bin/python cli.py check mydata.h5ad -d k562 \
     --group-by cell_type --where treatment=DMSO --min-cells 50
 ```
 
 One baseline per `--group-by` level, built only from cells matching every `--where`. It reports cells per group, genes expressed, and what share of counts landed in genes the decoder knows. A low share means a species or annotation mismatch.
 
-Run it with the same arguments plus a perturbation:
+Then run it, with the same data flags plus a perturbation:
 
 ```bash
-.venv/bin/python userdata.py predict mydata.h5ad --dataset k562 \
+.venv/bin/python cli.py predict -d k562 --h5ad mydata.h5ad \
     --group-by cell_type --where treatment=DMSO \
-    --perturbation "Drug name: Panobinostat
-Drug SMILES: Cc1[nH]c2ccccc2c1CCNCc1ccc(/C=C/C(=O)NO)cc1
-Concentration: 0.5 uM"
+    --drug Panobinostat --conc 0.5uM
 ```
 
-Each group writes a CSV of per-gene control, predicted expression and log-fold change, plus the raw output and an `.npy`. Format the perturbation exactly as the model card does, and describe knockdowns and cytokines with the gene's sentence from `kg_sentences.json`, never the bare symbol.
+One baseline, and one prediction, per `--group-by` level. The perturbation flags build the model card's exact formats for you, including the knowledge-graph sentence a knockdown or cytokine needs.
 
 **Pick the decoder that matches your assay**: `tahoe`, `sciplex`, `emeraldbay` or `l1000` for drugs; `k562`, `hepg2`, `jurkat`, `rpe1`, `vcc` or `norman` for CRISPR; `parse`, `dong` or `tisch` for cytokines and clinical samples. Decoders don't transfer across assays with different normalisation, so bulk L1000 and single-cell are not interchangeable.
 
@@ -112,7 +133,7 @@ Each group writes a CSV of per-gene control, predicted expression and log-fold c
 Verify the preprocessing end to end at any time:
 
 ```bash
-.venv/bin/python userdata.py selftest
+.venv/bin/python cli.py selftest
 ```
 
 It writes the shipped k562 control profiles back into an `.h5ad` as counts, runs them through the loader, and requires the published log1p values back exactly. Two mutations that must break it — counts moved onto the wrong gene names, and a doubled library-size target — have to be caught, so the check can't pass by accident.

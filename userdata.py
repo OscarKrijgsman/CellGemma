@@ -8,8 +8,8 @@ so any of the 13 decoders can be used, not just the two Google ships cells for.
 It deliberately does not import cellgemma: inspecting a file should not load 16 GB
 of model weights. That costs one duplicated four-line JSON helper.
 
-    python userdata.py inspect mydata.h5ad
-    python userdata.py check mydata.h5ad --dataset k562 --group-by cell_type
+Imported by cli.py, which is the command-line entry point. Importing this module
+does not load the model, so inspecting a file stays fast.
 """
 import argparse
 import json
@@ -246,16 +246,6 @@ def inspect_h5ad(path, gene_column=None, layer=None):
         print(f"\nWarning: {w}")
 
 
-def _parse_where(pairs):
-    out = {}
-    for p in pairs or []:
-        if "=" not in p:
-            raise SystemExit(f"--where needs COLUMN=VALUE, got {p!r}")
-        col, val = p.split("=", 1)
-        out.setdefault(col, []).append(val)
-    return out
-
-
 def selftest(tmpdir=None):
     """Round-trip the shipped control cells through the loader, both directions.
 
@@ -320,106 +310,3 @@ def selftest(tmpdir=None):
           f" -> {'caught' if caught_target else 'MISSED'}")
 
     return ok and caught_shuffle and caught_target
-
-
-def run_predict(a):
-    """Predict from an .h5ad baseline. Imports cellgemma late: loading 16 GB of
-    weights before the file has even been read would waste a failed run."""
-    import time
-
-    bs = load_h5ad_baselines(
-        a.path, a.dataset, layer=a.layer, gene_column=a.gene_column,
-        obs_filter=_parse_where(a.where), group_by=a.group_by,
-        min_cells=a.min_cells, target_sum=a.target_sum,
-    )
-    for w in dict.fromkeys(w for b in bs for w in b.warnings):
-        print(f"Warning: {w}", flush=True)
-    print(f"{len(bs)} baseline(s) from {a.path}; loading the model...", flush=True)
-    import cellgemma as cg
-
-    os.makedirs(a.out_dir, exist_ok=True)
-    for b in bs:
-        print(f"[{b.name}] {b.n_cells:,} cells, {(b.control > 0).sum():,} genes expressed", flush=True)
-        t0 = time.time()
-        text, expr, lfc = cg.predict(
-            a.dataset, a.perturbation, max_new_tokens=a.max_new_tokens,
-            profile=(b.genes, b.control, b.baseline),
-        )
-        stem = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in f"{a.dataset}_{b.name}")
-        with open(f"{a.out_dir}/{stem}.txt", "w") as f:
-            f.write(text)
-        np.save(f"{a.out_dir}/{stem}_lfc.npy", lfc)
-        np.savetxt(f"{a.out_dir}/{stem}.csv",
-                   np.array([b.genes, b.control.astype(str), expr.astype(str), lfc.astype(str)]).T,
-                   fmt="%s", delimiter=",",
-                   header="gene,control_log1p,predicted_log1p,predicted_lfc", comments="")
-        up = sum(t.startswith("+") for t in text.split())
-        down = sum(t.startswith("-") for t in text.split())
-        print(f"  {time.time() - t0:.0f}s, +{up}/-{down} genes -> {a.out_dir}/{stem}.csv", flush=True)
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("selftest", help="round-trip the shipped control cells; exits non-zero on failure")
-    for cmd in ("inspect", "check", "predict"):
-        p = sub.add_parser(cmd)
-        p.add_argument("path")
-        p.add_argument("--gene-column", help="var column holding gene symbols (for Ensembl-indexed files)")
-        p.add_argument("--layer", help="layer holding raw counts (default: X)")
-        if cmd in ("check", "predict"):
-            p.add_argument("--dataset", required=True, help="decoder whose gene space to build for, e.g. k562")
-            p.add_argument("--group-by", help="obs column: one baseline per level")
-            p.add_argument("--where", action="append", metavar="COL=VALUE",
-                           help="keep only matching cells; repeatable")
-            p.add_argument("--min-cells", type=int, default=10)
-            p.add_argument("--target-sum", type=float, help="override the library-size target")
-        if cmd == "predict":
-            p.add_argument("--perturbation", required=True,
-                           help="exactly as the model card formats it, e.g. "
-                                "'Drug name: Panobinostat\nDrug SMILES: ...\nConcentration: 0.5 uM'")
-            p.add_argument("--max-new-tokens", type=int, default=8192)
-            p.add_argument("--out-dir", default="outputs")
-    a = ap.parse_args()
-
-    if getattr(a, "path", None) and not os.path.exists(a.path):
-        raise SystemExit(f"error: no such file: {a.path}")
-
-    if a.cmd == "selftest":
-        print("selftest against the shipped k562 control cells:")
-        if not selftest():
-            raise SystemExit("SELFTEST FAILED")
-        print("selftest passed")
-        return
-
-    if a.cmd == "inspect":
-        inspect_h5ad(a.path, a.gene_column, a.layer)
-        return
-
-    if a.cmd == "predict":
-        run_predict(a)
-        return
-
-    bs = load_h5ad_baselines(
-        a.path, a.dataset, layer=a.layer, gene_column=a.gene_column,
-        obs_filter=_parse_where(a.where), group_by=a.group_by,
-        min_cells=a.min_cells, target_sum=a.target_sum,
-    )
-    print(f"{len(bs)} baseline(s) for the {a.dataset} decoder "
-          f"({bs[0].genes_found:,} of {len(bs[0].genes):,} decoder genes present, "
-          f"library-size target {bs[0].target_sum:,.0f})")
-    for b in bs:
-        top = [b.genes[i] for i in np.argsort(b.control)[::-1][:8]]
-        print(f"  {b.name:28} {b.n_cells:>7,} cells | {(b.control > 0).sum():>6,} genes expressed"
-              f" | {b.counts_mapped:5.1%} of counts kept | top: {' '.join(top)}")
-    for w in dict.fromkeys(w for b in bs for w in b.warnings):
-        print(f"Warning: {w}")
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except (ValueError, KeyError) as e:
-        # These carry a message naming the column or value at fault; a traceback
-        # adds nothing for someone pointing the tool at their own file.
-        raise SystemExit(f"error: {e.args[0] if e.args else e}")
