@@ -9,6 +9,7 @@ Run from the repo root. `HF_HUB_OFFLINE=1` stops Hugging Face from checking the 
 - Preprocessing gate: `HF_HUB_OFFLINE=1 .venv/bin/python cli.py selftest` (exits non-zero on failure; run after any change to userdata.py)
 - JS syntax: `/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc tools/jscheck.js -- app/static/app.js` (JavaScriptCore ships with macOS; parses without a DOM)
 - Browser gate, with the server running: `.venv/bin/python tools/uicheck.py` (exits non-zero on any console error; run after any change to app/static/)
+- Figure: `.venv/bin/python tools/make_figure.py` regenerates `docs/architecture.svg` and `.png` from source. Do not hand-edit the SVG. It renders in Chromium and exits non-zero if any box text escapes its box, which an XML check cannot see.
 
 There is no pytest suite. Node is not installed. `playwright` is in the venv for `tools/uicheck.py` and is deliberately not in requirements.txt, which stays runtime-only; its chromium build is already in `~/Library/Caches/ms-playwright`.
 

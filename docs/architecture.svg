@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="1020" viewBox="0 0 1180 1020" font-family="system-ui,-apple-system,Segoe UI,sans-serif">
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b4b4b4"/></marker></defs>
+<rect width="1180" height="1020" fill="#ffffff"/>
+<text x="40" y="46" font-size="23" font-weight="700" fill="#191919">CellGemma on a Mac: what Google ships, and what wraps it</text>
+<text x="40" y="70" font-size="13" fill="#5c5c5c">Google supplies the model and the prediction maths. Everything that gets your own cells in, and results back out, was built here.</text>
+<rect x="784" y="92" width="356" height="44" rx="8" fill="#fbfbfb" stroke="#b4b4b4"/>
+<rect x="800" y="106" width="15" height="15" rx="4" fill="#eaf2fd" stroke="#257de0" stroke-width="2"/>
+<text x="823" y="118" font-size="12" fill="#191919">From Google, Apache 2.0</text>
+<rect x="987" y="106" width="15" height="15" rx="4" fill="#fdf0e3" stroke="#b35c00" stroke-width="2" stroke-dasharray="4 3"/>
+<text x="1010" y="118" font-size="12" fill="#191919">Built here</text>
+<text x="40" y="152" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5c5c5c">1 — INPUTS</text>
+<rect class="bx" x="40" y="164" width="250" height="88" rx="9" fill="#fdf0e3" stroke="#b35c00" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="53" y="182" font-size="9.5" font-weight="700" letter-spacing="0.9" fill="#b35c00">BUILT HERE</text>
+<text x="53" y="202" font-size="15" font-weight="650" fill="#191919">Your .h5ad</text>
+<text class="bt" x="53" y="222" font-size="11.5" fill="#5c5c5c">any anndata file,</text>
+<text class="bt" x="53" y="238" font-size="11.5" fill="#5c5c5c">raw counts</text>
+<rect class="bx" x="312" y="164" width="250" height="88" rx="9" fill="#eaf2fd" stroke="#257de0" stroke-width="2"/>
+<text x="325" y="182" font-size="9.5" font-weight="700" letter-spacing="0.9" fill="#257de0">FROM GOOGLE</text>
+<text x="325" y="202" font-size="15" font-weight="650" fill="#191919">controls_sample.json</text>
+<text class="bt" x="325" y="222" font-size="11.5" fill="#5c5c5c">100 sample cells each,</text>
+<text class="bt" x="325" y="238" font-size="11.5" fill="#5c5c5c">tahoe and k562 only</text>
+<rect class="bx" x="584" y="164" width="250" height="88" rx="9" fill="#eaf2fd" stroke="#257de0" stroke-width="2"/>
+<text x="597" y="182" font-size="9.5" font-weight="700" letter-spacing="0.9" fill="#257de0">FROM GOOGLE</text>
+<text x="597" y="202" font-size="15" font-weight="650" fill="#191919">kg_sentences.json</text>
+<text class="bt" x="597" y="222" font-size="11.5" fill="#5c5c5c">19,881 gene</text>
+<text class="bt" x="597" y="238" font-size="11.5" fill="#5c5c5c">description sentences</text>
+<rect class="bx" x="856" y="164" width="284" height="88" rx="9" fill="#fdf0e3" stroke="#b35c00" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="869" y="182" font-size="9.5" font-weight="700" letter-spacing="0.9" fill="#b35c00">BUILT HERE</text>
+<text x="869" y="202" font-size="15" font-weight="650" fill="#191919">A drug name</text>
+<text class="bt" x="869" y="222" font-size="11.5" fill="#5c5c5c">looked up on PubChem,</text>
+<text class="bt" x="869" y="238" font-size="11.5" fill="#5c5c5c">canonicalised with RDKit</text>
+<text x="40" y="286" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5c5c5c">2 — PREPARE</text>
+<rect class="bx" x="40" y="298" width="250" height="104" rx="9" fill="#fdf0e3" stroke="#b35c00" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="53" y="316" font-size="9.5" font-weight="700" letter-spacing="0.9" fill="#b35c00">BUILT HERE</text>
+<text x="53" y="336" font-size="15" font-weight="650" fill="#191919">userdata.py</text>
+<text class="bt" x="53" y="356" font-size="11.5" fill="#5c5c5c">pseudobulk → subset to the</text>
+<text class="bt" x="53" y="372" font-size="11.5" fill="#5c5c5c">decoder's gene space →</text>
+<text class="bt" x="53" y="388" font-size="11.5" fill="#5c5c5c">library-size normalise → log1p</text>
+<rect class="bx" x="312" y="298" width="250" height="104" rx="9" fill="#eaf2fd" stroke="#257de0" stroke-width="2"/>
+<text x="325" y="316" font-size="9.5" font-weight="700" letter-spacing="0.9" fill="#257de0">FROM GOOGLE</text>
+<text x="325" y="336" font-size="15" font-weight="650" fill="#191919">load_control_cell</text>
+<text class="bt" x="325" y="356" font-size="11.5" fill="#5c5c5c">from the model card;</text>
+<text class="bt" x="325" y="372" font-size="11.5" fill="#5c5c5c">baseline = control +</text>
+<text class="bt" x="325" y="388" font-size="11.5" fill="#5c5c5c">mean_delta_global</text>
+<rect class="bx" x="584" y="298" width="556" height="104" rx="9" fill="#fdf0e3" stroke="#b35c00" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="597" y="316" font-size="9.5" font-weight="700" letter-spacing="0.9" fill="#b35c00">BUILT HERE</text>
+<text x="597" y="336" font-size="15" font-weight="650" fill="#191919">perturb.py</text>
+<text class="bt" x="597" y="356" font-size="11.5" fill="#5c5c5c">writes the card's exact wording: Drug name / SMILES /</text>
+<text class="bt" x="597" y="372" font-size="11.5" fill="#5c5c5c">Concentration, 'Gene knockdown: &lt;sentence&gt;', cytokine</text>
+<text class="bt" x="597" y="388" font-size="11.5" fill="#5c5c5c">sentences. One home for it, shared by the CLI and the UI.</text>
+<path d="M165,254 L165,290" fill="none" stroke="#b4b4b4" stroke-width="2" marker-end="url(#a)"/>
+<path d="M437,254 L437,290" fill="none" stroke="#b4b4b4" stroke-width="2" marker-end="url(#a)"/>
+<path d="M709,254 L709,276.0 L800,276.0 L800,290" fill="none" stroke="#b4b4b4" stroke-width="2" marker-end="url(#a)"/>
+<path d="M998,254 L998,276.0 L940,276.0 L940,290" fill="none" stroke="#b4b4b4" stroke-width="2" marker-end="url(#a)"/>
+<text x="40" y="436" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5c5c5c">3 — PREDICT</text>
+<rect class="bx" x="40" y="448" width="1100" height="72" rx="9" fill="#eaf2fd" stroke="#257de0" stroke-width="2"/>
+<text x="53" y="466" font-size="9.5" font-weight="700" letter-spacing="0.9" fill="#257de0">FROM GOOGLE</text>
+<text x="53" y="486" font-size="15" font-weight="650" fill="#191919">build_prompt</text>
+<text class="bt" x="53" y="506" font-size="11.5" fill="#5c5c5c">PREAMBLE + the perturbation text + 'Source:' the top 1,000 control genes + 'Mean Global prediction:' the top 1,000 baseline genes</text>
+<path d="M165,404 L165,426.0 L450,426.0 L450,440" fill="none" stroke="#b4b4b4" stroke-width="2" marker-end="url(#a)"/>
+<path d="M437,404 L437,426.0 L550,426.0 L550,440" fill="none" stroke="#b4b4b4" stroke-width="2" marker-end="url(#a)"/>
+<path d="M862,404 L862,426.0 L700,426.0 L700,440" fill="none" stroke="#b4b4b4" stroke-width="2" marker-end="url(#a)"/>
+<rect class="bx" x="230" y="546" width="720" height="88" rx="9" fill="#eaf2fd" stroke="#257de0" stroke-width="2"/>
+<text x="243" y="564" font-size="9.5" font-weight="700" letter-spacing="0.9" fill="#257de0">FROM GOOGLE</text>
+<text x="243" y="584" font-size="15" font-weight="650" fill="#191919">Gemma 4 E4B</text>
+<text class="bt" x="243" y="604" font-size="11.5" fill="#5c5c5c">15.5 GB over 3 shards · 42 layers · a 282,240-token vocabulary in which all 19,881 known</text>
+<text class="bt" x="243" y="620" font-size="11.5" fill="#5c5c5c">genes are one token each. Pinned to the Mac GPU (MPS) in bfloat16, about 9.6 tokens/s.</text>
+<path d="M590,520 L590,538" fill="none" stroke="#b4b4b4" stroke-width="2" marker-end="url(#a)"/>
+<rect class="bx" x="230" y="660" width="720" height="72" rx="9" fill="#eaf2fd" stroke="#257de0" stroke-width="2"/>
+<text x="243" y="678" font-size="9.5" font-weight="700" letter-spacing="0.9" fill="#257de0">FROM GOOGLE</text>
+<text x="243" y="698" font-size="15" font-weight="650" fill="#191919">+GENE / −GENE</text>
+<text class="bt" x="243" y="718" font-size="11.5" fill="#5c5c5c">a ranked list of the genes moving up or down, relative to the dataset-wide mean shift</text>
+<path d="M590,634 L590,652" fill="none" stroke="#b4b4b4" stroke-width="2" marker-end="url(#a)"/>
+<rect class="bx" x="230" y="758" width="720" height="88" rx="9" fill="#eaf2fd" stroke="#257de0" stroke-width="2"/>
+<text x="243" y="776" font-size="9.5" font-weight="700" letter-spacing="0.9" fill="#257de0">FROM GOOGLE</text>
+<text x="243" y="796" font-size="15" font-weight="650" fill="#191919">ExpressionDecoder × 13</text>
+<text class="bt" x="243" y="816" font-size="11.5" fill="#5c5c5c">one small MLP per dataset: input_dim 12, hidden [32, 32, 32], 2,699 parameters ·</text>
+<text class="bt" x="243" y="832" font-size="11.5" fill="#5c5c5c">turns that ranking into predicted expression and log-fold change for every gene</text>
+<path d="M590,732 L590,750" fill="none" stroke="#b4b4b4" stroke-width="2" marker-end="url(#a)"/>
+<text x="40" y="880" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5c5c5c">4 — RESULTS</text>
+<rect class="bx" x="40" y="892" width="1100" height="88" rx="9" fill="#fdf0e3" stroke="#b35c00" stroke-width="2" stroke-dasharray="6 4"/>
+<text x="53" y="910" font-size="9.5" font-weight="700" letter-spacing="0.9" fill="#b35c00">BUILT HERE</text>
+<text x="53" y="930" font-size="15" font-weight="650" fill="#191919">cli.py  and  the web UI</text>
+<text class="bt" x="53" y="950" font-size="11.5" fill="#5c5c5c">CSV and .npy out · queued runs with live token counts and cancel · plot, sortable tables,</text>
+<text class="bt" x="53" y="966" font-size="11.5" fill="#5c5c5c">run-to-run comparison · saved under runs/ and restored after a restart</text>
+<path d="M590,846 L590,884" fill="none" stroke="#b4b4b4" stroke-width="2" marker-end="url(#a)"/>
+</svg>
