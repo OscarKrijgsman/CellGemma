@@ -106,4 +106,5 @@ Four, all in `cellgemma.py`:
 ## Licence
 
 CellGemma's weights and the pipeline code adapted from its model card are Apache 2.0, Google
-DeepMind. Everything listed under *What was built around it* is this repo's own.
+DeepMind. Everything listed under *What was built around it* is this repo's own, released
+under the same licence; see [LICENSE](LICENSE).

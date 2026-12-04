@@ -173,4 +173,6 @@ CellGemma is a research model. Its predictions are hypotheses to test at the ben
 
 ## Licence
 
-CellGemma weights: Apache 2.0, Google DeepMind. The pipeline code is adapted from the [model card](https://huggingface.co/google/cellgemma-e4b).
+This repo is Apache 2.0, the same licence as the model it wraps; see [LICENSE](LICENSE).
+
+CellGemma's weights are Apache 2.0, Google DeepMind, and the pipeline in `cellgemma.py` is adapted from the [model card](https://huggingface.co/google/cellgemma-e4b). [ARCHITECTURE.md](ARCHITECTURE.md) says which parts those are.
