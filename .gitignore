@@ -6,3 +6,4 @@ __pycache__/
 outputs/
 runs/
 .claude/settings.local.json
+.ui-settings.json

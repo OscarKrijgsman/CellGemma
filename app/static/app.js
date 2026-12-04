@@ -257,14 +257,61 @@ function groupCount() {
 
 async function loadFiles() {
   const r = await api("/api/files");
+  state.folders = r.data_dirs;
+  renderFolders(r.missing_dirs);
   const opts = r.files
     .map((f) => `<option value="${esc(f.path)}">${esc(f.name)} · ${f.size_mb} MB</option>`).join("");
   $("#h5ad-file").innerHTML =
     `<option value="">${r.files.length ? "choose a file…" : "nothing found"}</option>` + opts;
   $("#h5ad-hint").textContent = !r.data_dirs.length
-    ? "Set CELLGEMMA_DATA_DIR to list files here, or type a full path below."
-    : `${r.files.length} .h5ad file${r.files.length === 1 ? "" : "s"} under ${r.data_dirs.join(", ")}.`
-      + (r.missing_dirs.length ? ` Missing: ${r.missing_dirs.join(", ")}.` : "");
+    ? "Add a folder above to list files, or type a full path below."
+    : `${r.files.length} .h5ad file${r.files.length === 1 ? "" : "s"} found`
+      + (r.truncated ? `, stopped at the ${r.limit}-file limit` : "")
+      + (r.missing_dirs.length ? `. Missing: ${r.missing_dirs.join(", ")}` : "") + ".";
+}
+
+function renderFolders(missing = []) {
+  const gone = new Set(missing);
+  $("#folder-chips").innerHTML = (state.folders || []).map((d) =>
+    `<li class="${gone.has(d) ? "warn" : ""}" title="${esc(d)}">${esc(shortPath(d))}`
+    + `<button type="button" data-folder="${esc(d)}" aria-label="Remove ${esc(d)}">&times;</button></li>`).join("");
+}
+
+/* Folder paths are long and the sidebar is narrow; the tail identifies one. */
+function shortPath(d) {
+  const parts = d.split("/").filter(Boolean);
+  if (parts.length <= 2) return d;
+  return (d.startsWith("/Users/") ? "~/…/" : "…/") + parts.slice(-2).join("/");
+}
+
+async function addFolder() {
+  const path = $("#folder-path").value.trim();
+  if (!path) { formError("Type a folder path to add."); return; }
+  const btn = $("#add-folder");
+  btn.disabled = true;
+  try {
+    const r = await api("/api/folders", { method: "POST", body: JSON.stringify({ path }) });
+    $("#folder-path").value = "";
+    // An empty folder is not an error, but saying nothing would look like one.
+    formError(r.n_h5ad
+      ? `${r.added}: ${r.n_h5ad} .h5ad file${r.n_h5ad === 1 ? "" : "s"}.`
+      : `${r.added} holds no .h5ad files.`, r.n_h5ad ? "ok" : "error");
+    await loadFiles();
+  } catch (e) {
+    formError(e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function removeFolder(path) {
+  try {
+    await api(`/api/folders?path=${encodeURIComponent(path)}`, { method: "DELETE" });
+    formError("");
+    await loadFiles();
+  } catch (e) {
+    formError(e.message);
+  }
 }
 
 const chosenPath = () => $("#h5ad-path").value.trim() || $("#h5ad-file").value;
@@ -659,6 +706,11 @@ async function init() {
   $("#decoder").onchange = () => setDecoder($("#decoder").value);
   for (const r of document.querySelectorAll("input[name=source]")) r.onchange = () => setSource(r.value);
   $("#inspect").onclick = doInspect;
+  $("#add-folder").onclick = addFolder;
+  $("#folder-path").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); addFolder(); } };
+  $("#folder-chips").onclick = (e) => {
+    if (e.target.dataset.folder) removeFolder(e.target.dataset.folder);
+  };
   $("#h5ad-file").onchange = () => { $("#h5ad-path").value = ""; if ($("#h5ad-file").value) doInspect(); };
   $("#h5ad-path").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); doInspect(); } };
   $("#where-col").onchange = fillWhereValues;

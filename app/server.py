@@ -38,10 +38,67 @@ SAMPLE_DATASETS = {
 CONTROLS = cg.load_hf_json("controls_sample.json")
 KG = cg.load_hf_json("kg_sentences.json")
 
-# Where the file picker looks. Colon-separated, like PATH. Unset means no listing,
-# and the user types a path instead; the server reads only what they name.
-DATA_DIRS = [Path(d).expanduser() for d in
-             os.environ.get("CELLGEMMA_DATA_DIR", "").split(":") if d.strip()]
+# Where the file picker looks. CELLGEMMA_DATA_DIR seeds it (colon-separated, like
+# PATH); after that the UI owns the list and it persists here. The server reads
+# only the paths the user names, and nothing is listed until they name one.
+SETTINGS_FILE = ROOT / ".ui-settings.json"
+ENV_DATA_DIRS = [d.strip() for d in os.environ.get("CELLGEMMA_DATA_DIR", "").split(":") if d.strip()]
+MAX_LISTED_FILES = 500
+settings_lock = threading.Lock()
+
+
+def load_settings() -> dict:
+    """Saved UI settings, falling back to the environment on first run.
+
+    A corrupt file must not take the server down with it; it is a convenience
+    list of folders, and the UI can always be given them again.
+    """
+    try:
+        saved = json.loads(SETTINGS_FILE.read_text())
+        if isinstance(saved.get("data_dirs"), list):
+            return {"data_dirs": [str(d) for d in saved["data_dirs"]]}
+        print(f"Ignoring {SETTINGS_FILE}: no data_dirs list in it", flush=True)
+    except FileNotFoundError:
+        pass
+    except (json.JSONDecodeError, OSError) as e:
+        print(f"Ignoring {SETTINGS_FILE}: {type(e).__name__}: {e}", flush=True)
+    return {"data_dirs": list(ENV_DATA_DIRS)}
+
+
+def save_settings(s: dict):
+    tmp = SETTINGS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(s, indent=2))
+    tmp.replace(SETTINGS_FILE)
+
+
+def data_dirs() -> list[Path]:
+    with settings_lock:
+        return [Path(d).expanduser() for d in load_settings()["data_dirs"]]
+
+
+def scan_h5ad(root: Path, budget: int) -> tuple[list[dict], bool]:
+    """.h5ad files under root, newest first, bounded.
+
+    os.walk rather than rglob so hidden directories can be pruned and the walk
+    stopped: a mistyped folder can easily be one with a million files under it,
+    and an unbounded scan would hang the request rather than answer it.
+    """
+    found, truncated = [], False
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for name in sorted(filenames):
+            if not name.endswith(".h5ad"):
+                continue
+            if len(found) >= budget:
+                return found, True
+            f = Path(dirpath) / name
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            found.append({"path": str(f), "name": name, "dir": dirpath,
+                          "size_mb": round(st.st_size / 1e6, 1), "mtime": st.st_mtime})
+    return found, truncated
 
 _decoders: dict[str, tuple] = {}
 _decoder_lock = threading.Lock()
@@ -259,25 +316,72 @@ def options():
             for ds, meta in SAMPLE_DATASETS.items()
         },
         "kg_genes": sorted(KG),
-        "data_dirs": [str(d) for d in DATA_DIRS],
+        "data_dirs": [str(d) for d in data_dirs()],
         "device": str(cg.model.device),
     }
 
 
 @app.get("/api/files")
 def list_files():
-    """The .h5ad files under CELLGEMMA_DATA_DIR. Empty if it is unset; a path can
-    still be typed, and nothing outside what the user names is ever read."""
-    out, missing = [], []
-    for d in DATA_DIRS:
+    """The .h5ad files under the configured folders, newest first."""
+    out, missing, truncated = [], [], False
+    for d in data_dirs():
         if not d.is_dir():
             missing.append(str(d))
             continue
-        for f in sorted(d.rglob("*.h5ad")):
-            st = f.stat()
-            out.append({"path": str(f), "name": f.name, "dir": str(f.parent),
-                        "size_mb": round(st.st_size / 1e6, 1), "mtime": st.st_mtime})
-    return {"data_dirs": [str(d) for d in DATA_DIRS], "missing_dirs": missing, "files": out}
+        found, cut = scan_h5ad(d, MAX_LISTED_FILES - len(out))
+        out += found
+        truncated = truncated or cut
+    out.sort(key=lambda f: -f["mtime"])
+    return {"data_dirs": [str(d) for d in data_dirs()], "missing_dirs": missing,
+            "truncated": truncated, "limit": MAX_LISTED_FILES, "files": out}
+
+
+class DirIn(BaseModel):
+    path: str
+
+
+@app.get("/api/folders")
+def get_folders():
+    return {"data_dirs": [str(d) for d in data_dirs()],
+            "env_data_dirs": ENV_DATA_DIRS,
+            "settings_file": str(SETTINGS_FILE)}
+
+
+@app.post("/api/folders")
+def add_folder(body: DirIn):
+    """Add a folder to search. Rejects one that is not a readable directory, so a
+    typo is caught here rather than showing up as an empty file list."""
+    d = Path(body.path.strip()).expanduser()
+    if not body.path.strip():
+        raise HTTPException(400, "Type a folder path")
+    if not d.exists():
+        raise HTTPException(400, f"No such folder: {d}")
+    if not d.is_dir():
+        raise HTTPException(400, f"Not a folder: {d}")
+    try:
+        os.scandir(d).close()
+    except OSError as e:
+        raise HTTPException(400, f"Cannot read {d}: {e.strerror or e}")
+    with settings_lock:
+        s = load_settings()
+        if str(d) not in s["data_dirs"]:
+            s["data_dirs"].append(str(d))
+            save_settings(s)
+    n, cut = scan_h5ad(d, MAX_LISTED_FILES)
+    return {"data_dirs": s["data_dirs"], "added": str(d),
+            "n_h5ad": len(n), "truncated": cut}
+
+
+@app.delete("/api/folders")
+def remove_folder(path: str):
+    with settings_lock:
+        s = load_settings()
+        if path not in s["data_dirs"]:
+            raise HTTPException(404, f"{path} is not in the list")
+        s["data_dirs"] = [d for d in s["data_dirs"] if d != path]
+        save_settings(s)
+    return {"data_dirs": s["data_dirs"]}
 
 
 @app.get("/api/inspect")

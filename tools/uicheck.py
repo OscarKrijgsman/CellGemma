@@ -18,8 +18,13 @@ def main() -> int:
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         page = browser.new_page(viewport={"width": 1280, "height": 1000})
+        # Chrome logs every non-2xx fetch as a console error, including the 4xx the
+        # UI asks for on purpose and displays properly (a bad folder path, an
+        # unreadable file). Those say nothing about the page being broken, and a
+        # fetch that genuinely goes unhandled still surfaces as a pageerror or as
+        # the explicit console.error in init()'s catch.
         page.on("console", lambda m: problems.append(f"console.{m.type}: {m.text}")
-                if m.type == "error" else None)
+                if m.type == "error" and "Failed to load resource" not in m.text else None)
         page.on("pageerror", lambda e: problems.append(f"pageerror: {e}"))
         page.goto(URL, wait_until="networkidle")
         page.wait_for_timeout(800)

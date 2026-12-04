@@ -2,7 +2,7 @@
 
 Run from the repo root. `HF_HUB_OFFLINE=1` stops Hugging Face from checking the network on every load.
 
-- Web UI: `CELLGEMMA_DATA_DIR=/Users/oscarkrijgsman/Documents/Data/AIVirtualCell/data/raw HF_HUB_OFFLINE=1 .venv/bin/python -m uvicorn app.server:app --port 8001` (check the port with `lsof -i:8001` first). The env var only fills the file picker.
+- Web UI: `HF_HUB_OFFLINE=1 .venv/bin/python -m uvicorn app.server:app --port 8001` (check the port with `lsof -i:8001` first)
 - CLI: `HF_HUB_OFFLINE=1 .venv/bin/python -u cli.py predict -d k562 --sample-cell 0 --knockdown MYC --max-new-tokens 512`
 - Perturbation text without loading the model: add `--dry-run`
 - Syntax check after edits: `.venv/bin/python -m py_compile cli.py cellgemma.py userdata.py perturb.py app/server.py`
@@ -16,7 +16,7 @@ There is no pytest suite. Node is not installed. `playwright` is in the venv for
 
 - Generation runs at about 9.6 tokens/s; a full prediction takes up to 15 minutes. Use `max_new_tokens=512` for quick checks.
 - Never pipe a running prediction through `tail`/`grep`: buffered output looks like a hang.
-- `runs/` holds saved UI runs and is gitignored.
+- `runs/` holds saved UI runs and is gitignored. `.ui-settings.json` holds the UI's folder list and is gitignored too; delete it to reset the picker. `CELLGEMMA_DATA_DIR` seeds that list only when the file is absent, so exporting it will not change an existing one.
 - The venv is Python 3.14, not 3.15: h5py has no 3.15 wheel.
 - `userdata.py`, `perturb.py` and `cli.py` must not import cellgemma at module level; that would load 16 GB of weights just to inspect a file. cli.py imports it inside cmd_predict.
 - Perturbation text formats live in `perturb.py` only, shared by cli.py and app/server.py. Do not re-spell them.

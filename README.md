@@ -65,11 +65,12 @@ Keep `-u` and don't pipe the output through `tail` or `grep`. Buffered output ma
 ## Web interface
 
 ```bash
-CELLGEMMA_DATA_DIR=~/path/to/your/h5ad \
-  HF_HUB_OFFLINE=1 .venv/bin/python -m uvicorn app.server:app --port 8001
+HF_HUB_OFFLINE=1 .venv/bin/python -m uvicorn app.server:app --port 8001
 ```
 
-Then open http://localhost:8001. The model loads once at startup and stays in memory. `CELLGEMMA_DATA_DIR` is optional and only fills the file picker; without it you type a path instead. Colon-separate several directories. The server reads only the file you name.
+Then open http://localhost:8001. The model loads once at startup and stays in memory.
+
+Point it at your data under **Folders to search** in the own-data panel: type or paste a folder, press Add, and its `.h5ad` files appear in the picker. A path that is not a readable directory is refused on the spot rather than showing up as an empty list. Folders are saved to `.ui-settings.json` (gitignored) and survive a restart, and the × on each chip removes it. `CELLGEMMA_DATA_DIR` still works as a colon-separated starting value for a fresh install, but it is no longer needed. The scan skips hidden directories and stops at 500 files, so a mistyped folder cannot hang the page; the server reads only the paths you give it.
 
 A prediction is three independent choices:
 

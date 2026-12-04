@@ -161,5 +161,8 @@ fieldset.baseline legend { padding: 0 6px; color: var(--ink-2); font-size: 12px;
 .insp .warns { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .insp .warns li { color: var(--warn); }
 .warn { color: var(--warn); }
+.chips li.warn { color: var(--warn); }
+.chips li { max-width: 100%; }
+.chips li { overflow: hidden; }
 .ok { color: var(--ok); font-size: 12px; margin: 0; }
 .ok:empty { display: none; }
